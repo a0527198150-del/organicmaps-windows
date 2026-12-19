@@ -17,7 +17,10 @@ permissions:
 
 jobs:
   package:
-    runs-on: ubuntu-latest
+    runs-on: windows-2025
+    defaults:
+      run:
+        shell: bash
     steps:
       - name: Download build artifact
         uses: actions/download-artifact@v4
@@ -27,6 +30,12 @@ jobs:
           run-id: ${{ github.event.inputs.run_id }}
           github-token: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: Add Microsoft Visual C++ runtime DLLs (app-local)
+        run: |
+          for f in msvcp140.dll msvcp140_1.dll msvcp140_2.dll msvcp140_atomic_wait.dll vcruntime140.dll vcruntime140_1.dll concrt140.dll; do
+            if [ -f "/c/Windows/System32/$f" ]; then cp -v "/c/Windows/System32/$f" OrganicMaps/; fi
+          done
+
       - name: List contents
         run: |
           find OrganicMaps -maxdepth 2 | sort | head -100
@@ -35,7 +44,7 @@ jobs:
       - name: Zip and split
         run: |
           mkdir out
-          zip -9 -r -q out/OrganicMaps-Windows.zip OrganicMaps
+          7z a -tzip -mx=9 out/OrganicMaps-Windows.zip OrganicMaps > /dev/null
           sha256sum out/OrganicMaps-Windows.zip | tee out/SHA256.txt
           ls -l out
           cd out && split -b 45m -d OrganicMaps-Windows.zip OrganicMaps-Windows.zip.part && rm OrganicMaps-Windows.zip && ls -l

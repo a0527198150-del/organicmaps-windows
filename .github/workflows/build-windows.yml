@@ -10,8 +10,6 @@ on:
         description: Upstream commit, branch or tag to build
         required: false
         default: a19427c55ac5dc6f39cae654d18184f0a8765eb4
-  push:
-    branches: [main]
 
 permissions:
   contents: read
