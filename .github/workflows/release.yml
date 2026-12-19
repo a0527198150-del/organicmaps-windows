@@ -1,0 +1,52 @@
+name: Publish Windows release
+
+# Publishes the packaged ZIP from the "download" branch as a GitHub Release,
+# so it can be downloaded with a plain link.
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag
+        required: true
+      upstream_ref:
+        description: Upstream Organic Maps commit the build came from
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Fetch packaged parts
+        uses: actions/checkout@v4
+        with:
+          ref: download
+          path: parts
+
+      - name: Reassemble and verify ZIP
+        run: |
+          cat parts/OrganicMaps-Windows.zip.part* > OrganicMaps-Windows.zip
+          expected=$(tr -d '\r' < parts/SHA256.txt | awk '{print $1}')
+          actual=$(sha256sum OrganicMaps-Windows.zip | awk '{print $1}')
+          echo "expected $expected"; echo "actual   $actual"
+          test "$expected" = "$actual"
+          unzip -l OrganicMaps-Windows.zip | tail -1
+
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.event.inputs.tag }}
+          UPSTREAM: ${{ github.event.inputs.upstream_ref }}
+        run: |
+          cat > notes.md <<NOTES
+          Unofficial Windows build of [Organic Maps](https://organicmaps.app), built by GitHub Actions from the official source at organicmaps/organicmaps commit \`$UPSTREAM\`, following the project's own Windows CI steps. Portable: unzip and run \`OrganicMaps.exe\`. Unsigned, so Windows SmartScreen may warn on first launch.
+
+          Organic Maps is licensed under Apache-2.0 and its map data under ODbL; the license files are in the \`licenses\` folder inside the ZIP. The Microsoft Visual C++ runtime DLLs are included for app-local use.
+          NOTES
+          gh release create "$TAG" OrganicMaps-Windows.zip \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "Organic Maps for Windows ($TAG)" \
+            --notes-file notes.md
