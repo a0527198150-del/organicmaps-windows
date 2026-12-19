@@ -1,0 +1,89 @@
+name: Build Organic Maps for Windows
+
+# Builds the Windows desktop app from the official Organic Maps source,
+# using the same steps as the project's own "Windows direct staging" CI job.
+
+on:
+  workflow_dispatch:
+    inputs:
+      upstream_ref:
+        description: Upstream commit, branch or tag to build
+        required: false
+        default: a19427c55ac5dc6f39cae654d18184f0a8765eb4
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+env:
+  UPSTREAM_REF: ${{ github.event.inputs.upstream_ref || 'a19427c55ac5dc6f39cae654d18184f0a8765eb4' }}
+  WINDOWS_QT_VERSION: '6.8.3'
+  WINDOWS_QT_ARCH: msvc2022_64
+
+jobs:
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 240
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout Organic Maps sources
+        uses: actions/checkout@v4
+        with:
+          repository: organicmaps/organicmaps
+          ref: ${{ env.UPSTREAM_REF }}
+          fetch-depth: 128
+
+      - name: Checkout submodules
+        run: git submodule update --depth 1 --init --recursive --jobs=20
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install Qt
+        uses: jurplel/install-qt-action@v4
+        with:
+          dir: ${{ runner.temp }}
+          version: ${{ env.WINDOWS_QT_VERSION }}
+          arch: win64_${{ env.WINDOWS_QT_ARCH }}
+          cache: true
+          set-env: false
+
+      - name: Configure Qt
+        run: |
+          qt_root="$(cygpath -m "$RUNNER_TEMP")/Qt/$WINDOWS_QT_VERSION/$WINDOWS_QT_ARCH"
+          test -f "$qt_root/bin/qmake.exe"
+          echo "$qt_root/bin" >> "$GITHUB_PATH"
+          echo "QT_PATH=$qt_root" >> "$GITHUB_ENV"
+
+      - name: Set up MSVC environment
+        uses: TheMrMilchmann/setup-msvc-dev@v4.1.0
+        with:
+          arch: x64
+
+      - name: Configure
+        env:
+          CC: cl.exe
+          CXX: cl.exe
+        run: |
+          cmake --preset ci-windows \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_TESTING=OFF -DBUILD_DESIGNER=OFF \
+            -DOMIM_WINDOWS_DISTRIBUTION=direct
+
+      - name: Build desktop app
+        run: cmake --build --preset ci-windows --target desktop
+
+      - name: Stage runtime folder
+        run: cmake --install build --prefix dist/OrganicMaps --component WindowsRuntime
+
+      - name: Upload Windows folder
+        uses: actions/upload-artifact@v4
+        with:
+          name: OrganicMaps-Windows
+          path: dist/OrganicMaps/
+          if-no-files-found: error
+          retention-days: 30
