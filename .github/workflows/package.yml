@@ -1,0 +1,51 @@
+name: Package Windows build for download
+
+# Takes the OrganicMaps-Windows artifact of a finished build run, zips it,
+# and stores it (split into parts under GitHub's file size limit) on the
+# "download" branch, so it can be fetched with plain git.
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: Run id of the "Build Organic Maps for Windows" run
+        required: true
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  package:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download build artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: OrganicMaps-Windows
+          path: OrganicMaps
+          run-id: ${{ github.event.inputs.run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: List contents
+        run: |
+          find OrganicMaps -maxdepth 2 | sort | head -100
+          du -sh OrganicMaps
+
+      - name: Zip and split
+        run: |
+          mkdir out
+          zip -9 -r -q out/OrganicMaps-Windows.zip OrganicMaps
+          sha256sum out/OrganicMaps-Windows.zip | tee out/SHA256.txt
+          ls -l out
+          cd out && split -b 45m -d OrganicMaps-Windows.zip OrganicMaps-Windows.zip.part && rm OrganicMaps-Windows.zip && ls -l
+
+      - name: Push to download branch
+        run: |
+          cd out
+          git init -q -b download
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit -q -m "Windows build from run ${{ github.event.inputs.run_id }}"
+          git push -f "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git" download
