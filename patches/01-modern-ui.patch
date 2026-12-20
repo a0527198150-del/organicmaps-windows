@@ -1,0 +1,1616 @@
+diff --git a/qt/draw_widget.cpp b/qt/draw_widget.cpp
+index 4c4dcb83ed..bb4ad2de28 100644
+--- a/qt/draw_widget.cpp
++++ b/qt/draw_widget.cpp
+@@ -4,6 +4,7 @@
+ #include "qt/editor_dialog.hpp"
+ #include "qt/mainwindow.hpp"
+ #include "qt/qt_common/helpers.hpp"
++#include "qt/qt_common/translations.hpp"
+ #include "qt/routing_settings_dialog.hpp"
+ #include "qt/screenshoter.hpp"
+ 
+@@ -23,6 +24,7 @@
+ #include "indexer/editable_map_object.hpp"
+ 
+ #include "platform/platform.hpp"
++#include "platform/settings.hpp"
+ 
+ #include "coding/reader.hpp"
+ 
+@@ -39,12 +41,23 @@
+ #include <QtWidgets/QDialog>
+ #include <QtWidgets/QDialogButtonBox>
+ #include <QtWidgets/QMenu>
++#include <QtWidgets/QToolTip>
+ 
+ #include <string>
+ #include <vector>
+ 
+ namespace qt
+ {
++namespace
++{
++bool IsDeveloperMode()
++{
++  bool developerMode = false;
++  settings::TryGet(settings::kDeveloperMode, developerMode);
++  return developerMode;
++}
++}  // namespace
++
+ using namespace qt::common;
+ 
+ namespace
+@@ -259,6 +272,10 @@ void DrawWidget::mousePressEvent(QMouseEvent * e)
+     {
+       SubmitBookmark(pt);
+     }
++    else if (!m_selectionMode && !IsCommandModifier(e) && !IsDeveloperMode())
++    {
++      ShowMapContextMenu(e, pt);
++    }
+     else if (!m_selectionMode || IsCommandModifier(e))
+     {
+       ShowInfoPopup(e, pt);
+@@ -549,8 +566,10 @@ void DrawWidget::SubmitRoutingPoint(m2::PointD const & pt, bool pointIsMercator)
+   if (isIntermediate && !rm.CouldAddIntermediatePoint())
+     rm.RemoveRoutePoint(RouteMarkType::Intermediate, 0);
+ 
+-  // Insert implicit start point.
+-  if (m_routePointAddMode == RouteMarkType::Finish && rm.GetRoutePoints().empty())
++  // Insert implicit start point, only when there is a position to start from:
++  // a desktop usually has no GPS, and a "my position" start that never resolves blocks the route.
++  if (m_routePointAddMode == RouteMarkType::Finish && rm.GetRoutePoints().empty() &&
++      (m_framework.GetCurrentPosition() || IsDeveloperMode()))
+   {
+     RouteMarkData startPoint;
+     startPoint.m_pointType = RouteMarkType::Start;
+@@ -585,6 +604,44 @@ void DrawWidget::SubmitRoutingPoint(m2::PointD const & pt, bool pointIsMercator)
+   }
+ }
+ 
++void DrawWidget::ShowMapContextMenu(QMouseEvent * e, m2::PointD const & pt)
++{
++  m2::PointD const mercator = P2G(pt);
++  auto & rm = m_framework.GetRoutingManager();
++
++  QMenu menu(this);
++  QAction * fromHere = menu.addAction(QIcon(":/navig64/point-start.png"), Tr("p2p_from_here"));
++  QAction * toHere = menu.addAction(QIcon(":/modern/directions.svg"), Tr("p2p_to_here"));
++  QAction * addStop = nullptr;
++  if (rm.GetRoutePointsCount() >= 2)
++    addStop = menu.addAction(QIcon(":/navig64/point-intermediate.png"), Tr("placepage_add_stop"));
++  menu.addSeparator();
++  QAction * bookmark = menu.addAction(QIcon(":/modern/bookmark.svg"), Tr("bookmark"));
++
++  QAction * chosen = menu.exec(e->globalPosition().toPoint());
++  if (chosen == nullptr)
++    return;
++
++  if (chosen == bookmark)
++  {
++    SubmitBookmark(pt);
++    return;
++  }
++
++  RouteMarkType const type = chosen == fromHere ? RouteMarkType::Start
++                           : chosen == toHere   ? RouteMarkType::Finish
++                                                : RouteMarkType::Intermediate;
++  if (chosen == addStop || chosen == fromHere || chosen == toHere)
++  {
++    RoutePointFromPlace(type, mercator);
++    bool hasStart = false;
++    for (auto const & p : rm.GetRoutePoints())
++      hasStart = hasStart || p.m_pointType == RouteMarkType::Start;
++    if (!hasStart)
++      QToolTip::showText(e->globalPosition().toPoint(), Tr("choose_start_location"), this);
++  }
++}
++
+ void DrawWidget::SubmitBookmark(m2::PointD const & pt)
+ {
+   auto & manager = m_framework.GetBookmarkManager();
+diff --git a/qt/draw_widget.hpp b/qt/draw_widget.hpp
+index c1d826f889..68a299a2fd 100644
+--- a/qt/draw_widget.hpp
++++ b/qt/draw_widget.hpp
+@@ -106,6 +106,8 @@ private:
+   void SubmitRoutingPoint(m2::PointD const & pt, bool pointIsMercator);
+   void SubmitBookmark(m2::PointD const & pt);
+   void ShowPlacePage();
++  // Right-click menu of the consumer UI: directions from/to here, add a stop, bookmark.
++  void ShowMapContextMenu(QMouseEvent * e, m2::PointD const & pt);
+ 
+   void VisualizeMwmsBordersInRect(m2::RectD const & rect, bool withVertices, bool fromPackedPolygon, bool boundingBox);
+ 
+diff --git a/qt/main.cpp b/qt/main.cpp
+index 499cb5bd19..f5347d08d8 100644
+--- a/qt/main.cpp
++++ b/qt/main.cpp
+@@ -24,6 +24,8 @@
+ 
+ #include <QObject>
+ #include <QtGlobal>
++#include <QtCore/QFile>
++#include <QtGui/QPalette>
+ #include <QtGui/QStyleHints>
+ #include <QtWidgets/QApplication>
+ #include <QtWidgets/QFileDialog>
+@@ -172,6 +174,35 @@ int main(int argc, char * argv[])
+ #else
+   QApplication::setApplicationName("Organic Maps");
+ #endif
++  // Modern light look: Fusion keeps widgets identical on every Windows version, the palette and
++  // the stylesheet give the Google-like surfaces, rounded cards and the blue accent.
++  {
++    QApplication::setStyle("Fusion");
++    QPalette palette;
++    palette.setColor(QPalette::Window, QColor(0xFF, 0xFF, 0xFF));
++    palette.setColor(QPalette::WindowText, QColor(0x20, 0x21, 0x24));
++    palette.setColor(QPalette::Base, QColor(0xFF, 0xFF, 0xFF));
++    palette.setColor(QPalette::AlternateBase, QColor(0xF8, 0xF9, 0xFA));
++    palette.setColor(QPalette::Text, QColor(0x20, 0x21, 0x24));
++    palette.setColor(QPalette::Button, QColor(0xFF, 0xFF, 0xFF));
++    palette.setColor(QPalette::ButtonText, QColor(0x20, 0x21, 0x24));
++    palette.setColor(QPalette::Highlight, QColor(0x1A, 0x73, 0xE8));
++    palette.setColor(QPalette::HighlightedText, QColor(0xFF, 0xFF, 0xFF));
++    palette.setColor(QPalette::Link, QColor(0x1A, 0x73, 0xE8));
++    palette.setColor(QPalette::PlaceholderText, QColor(0x5F, 0x63, 0x68));
++    palette.setColor(QPalette::ToolTipBase, QColor(0x3C, 0x40, 0x43));
++    palette.setColor(QPalette::ToolTipText, QColor(0xFF, 0xFF, 0xFF));
++    QApplication::setPalette(palette);
++#ifdef OMIM_OS_WINDOWS
++    QFont font("Segoe UI");
++    font.setPointSizeF(10);
++    QApplication::setFont(font);
++#endif
++    QFile qss(":/modern/theme.qss");
++    if (qss.open(QIODevice::ReadOnly))
++      app.setStyleSheet(QString::fromUtf8(qss.readAll()));
++  }
++
+   auto const & preferred = languages::GetSystemPreferred();
+   auto qtTranslator = qt::InstallTranslator(app, {preferred.data(), preferred.size()});
+   auto const dataSizeLocale = qt::GetDataSizeLocale(*qtTranslator);
+diff --git a/qt/mainwindow.cpp b/qt/mainwindow.cpp
+index 4cdbf5d5de..3654c84e7a 100644
+--- a/qt/mainwindow.cpp
++++ b/qt/mainwindow.cpp
+@@ -19,6 +19,7 @@
+ #include "map/place_page_info.hpp"
+ 
+ #include "platform/platform.hpp"
++#include "platform/preferred_languages.hpp"
+ #include "platform/settings.hpp"
+ 
+ #include "base/assert.hpp"
+@@ -45,7 +46,16 @@
+ #include <QtCore/QAbstractEventDispatcher>
+ #include <QtCore/QLocale>
+ #include <QtGui/QCloseEvent>
++#include <QtCore/QTimer>
++#include <QtGui/QShortcut>
+ #include <QtWidgets/QDockWidget>
++#include <QtWidgets/QFrame>
++#include <QtWidgets/QGridLayout>
++#include <QtWidgets/QMenu>
++#include <QtWidgets/QProgressBar>
++#include <QtWidgets/QStyle>
++#include <QtWidgets/QToolButton>
++#include <QtWidgets/QVBoxLayout>
+ #include <QtWidgets/QHBoxLayout>
+ #include <QtWidgets/QLabel>
+ #include <QtWidgets/QMenuBar>
+@@ -68,12 +78,25 @@ namespace qt
+ {
+ namespace
+ {
+-template <class T>
+-T * CreateBlackControl(QString const & name)
++// A round floating button over the map; theme.qss styles every QToolButton#mapFab.
++QToolButton * CreateMapFab(QString const & iconPath, QString const & toolTip, QWidget * parent)
+ {
+-  T * p = new T(name);
+-  p->setStyleSheet("color: black;");
+-  return p;
++  auto * btn = new QToolButton(parent);
++  btn->setObjectName("mapFab");
++  btn->setIcon(QIcon(iconPath));
++  btn->setIconSize(QSize(22, 22));
++  btn->setToolTip(toolTip);
++  btn->setCursor(Qt::PointingHandCursor);
++  btn->setFocusPolicy(Qt::NoFocus);
++  btn->setAutoRaise(false);
++  return btn;
++}
++
++void Repolish(QWidget * w)
++{
++  w->style()->unpolish(w);
++  w->style()->polish(w);
++  w->update();
+ }
+ 
+ }  // namespace
+@@ -121,10 +144,18 @@ MainWindow::MainWindow(Framework & framework, std::unique_ptr<ScreenshotParams>
+ 
+   connect(m_pDrawWidget, SIGNAL(BeforeEngineCreation()), this, SLOT(OnBeforeEngineCreation()));
+ 
++  {
++    bool developerMode = false;
++    settings::TryGet(settings::kDeveloperMode, developerMode);
++    m_consumerUi = !developerMode && !m_screenshotMode;
++  }
++
+   CreateCountryStatusControls();
+   CreateNavigationBar();
+   CreateSearchBarAndPanel();
+   CreatePlacePagePanel();
++  if (m_consumerUi)
++    CreateMapOverlay();
+ 
+   QString caption = QCoreApplication::applicationName();
+ 
+@@ -146,6 +177,9 @@ MainWindow::MainWindow(Framework & framework, std::unique_ptr<ScreenshotParams>
+       ->setMenuRole(QAction::AboutRole);
+   helpMenu->addAction(Tr("app_exit"), QKeySequence(Qt::CTRL | Qt::Key_Q), this, SLOT(close()));
+   menuBar()->addMenu(helpMenu);
++  // The floating menu button on the map holds these items in the consumer UI.
++  if (m_consumerUi)
++    menuBar()->setVisible(false);
+ #else
+   {
+     // create items in the system menu
+@@ -199,7 +233,22 @@ MainWindow::MainWindow(Framework & framework, std::unique_ptr<ScreenshotParams>
+     }
+     settings::Set("ShowWelcome", false);
+ 
+-    if (bShowUpdateDialog)
++    std::string const twine = languages::GetCurrentTwine();
++    if (bShowUpdateDialog && m_consumerUi && (twine == "he" || twine == "iw"))
++    {
++      // Show Israel right away: the download card at the bottom offers its map in one click.
++      QTimer::singleShot(1200, this, [this]()
++      {
++        storage::CountryId const israel = "Israel";
++        if (!GetFramework().GetStorage().IsNode(israel))
++          return;
++        m_pinnedCountry = israel;
++        GetFramework().ShowNode(israel);
++        if (m_onCountryChanged)
++          m_onCountryChanged(israel);
++      });
++    }
++    else if (bShowUpdateDialog)
+       ShowUpdateDialog();
+   }
+ #endif  // NO_DOWNLOADER
+@@ -246,11 +295,21 @@ void MainWindow::LocationStateModeChanged(location::EMyPositionMode mode)
+     m_locationService->Start();
+     m_pMyPositionAction->setIcon(QIcon(":/navig64/location-search.png"));
+     m_pMyPositionAction->setToolTip(Tr("looking_for_position"));
++    if (m_myPositionFab)
++    {
++      m_myPositionFab->setIcon(QIcon(":/modern/my_location_search.svg"));
++      m_myPositionFab->setToolTip(Tr("looking_for_position"));
++    }
+     return;
+   }
+ 
+   m_pMyPositionAction->setIcon(QIcon(":/navig64/location.png"));
+   m_pMyPositionAction->setToolTip(Tr("core_my_position"));
++  if (m_myPositionFab)
++  {
++    m_myPositionFab->setIcon(QIcon(":/modern/my_location.svg"));
++    m_myPositionFab->setToolTip(Tr("core_my_position"));
++  }
+ }
+ 
+ void MainWindow::CreateNavigationBar()
+@@ -438,9 +497,11 @@ void MainWindow::CreateNavigationBar()
+   pToolBar->addAction(QIcon(":/navig64/download.png"), Tr("download_maps"), this, SLOT(ShowUpdateDialog()));
+ #endif  // NO_DOWNLOADER
+ 
+-  if (m_screenshotMode)
++  // The consumer UI keeps this toolbar (and its actions) but shows floating controls instead.
++  if (m_screenshotMode || m_consumerUi)
+     pToolBar->setVisible(false);
+ 
++  m_navBar = pToolBar;
+   addToolBar(Qt::RightToolBarArea, pToolBar);
+ }
+ 
+@@ -451,28 +512,61 @@ Framework & MainWindow::GetFramework() const
+ 
+ void MainWindow::CreateCountryStatusControls()
+ {
+-  QHBoxLayout * mainLayout = new QHBoxLayout();
+-  m_downloadButton = CreateBlackControl<QPushButton>(Tr("download"));
+-  mainLayout->addWidget(m_downloadButton, 0, Qt::AlignHCenter);
++  // One grid over the map holds every floating control; its cells mirror in right-to-left languages.
++  auto * grid = new QGridLayout();
++  grid->setContentsMargins(14, 14, 14, 18);
++  grid->setSpacing(10);
++  grid->setRowStretch(1, 1);
++  grid->setColumnStretch(1, 1);
++
++  m_statusCard = new QFrame();
++  m_statusCard->setObjectName("statusCard");
++  auto * cardLayout = new QHBoxLayout(m_statusCard);
++  cardLayout->setContentsMargins(14, 8, 8, 8);
++  cardLayout->setSpacing(10);
++
++  m_downloadingStatusLabel = new QLabel(Tr("downloading"));
++  cardLayout->addWidget(m_downloadingStatusLabel);
++  m_downloadingStatusLabel->setVisible(false);
++
++  m_downloadProgress = new QProgressBar();
++  m_downloadProgress->setRange(0, 100);
++  m_downloadProgress->setTextVisible(false);
++  m_downloadProgress->setFixedWidth(160);
++  cardLayout->addWidget(m_downloadProgress);
++  m_downloadProgress->setVisible(false);
++
++  m_downloadButton = new QPushButton(Tr("download"));
++  m_downloadButton->setObjectName("primary");
++  m_downloadButton->setIcon(QIcon(":/modern/download.svg"));
++  m_downloadButton->setCursor(Qt::PointingHandCursor);
++  cardLayout->addWidget(m_downloadButton);
+   m_downloadButton->setVisible(false);
+   connect(m_downloadButton, &QAbstractButton::released, this, &MainWindow::OnDownloadClicked);
+ 
+-  m_retryButton = CreateBlackControl<QPushButton>(Tr("downloader_retry"));
+-  mainLayout->addWidget(m_retryButton, 0, Qt::AlignHCenter);
++  m_retryButton = new QPushButton(Tr("downloader_retry"));
++  m_retryButton->setObjectName("primary");
++  m_retryButton->setCursor(Qt::PointingHandCursor);
++  cardLayout->addWidget(m_retryButton);
+   m_retryButton->setVisible(false);
+   connect(m_retryButton, &QAbstractButton::released, this, &MainWindow::OnRetryDownloadClicked);
+ 
+-  m_downloadingStatusLabel = CreateBlackControl<QLabel>(Tr("downloading"));
+-  mainLayout->addWidget(m_downloadingStatusLabel, 0, Qt::AlignHCenter);
+-  m_downloadingStatusLabel->setVisible(false);
++  m_statusCard->setVisible(false);
++  grid->addWidget(m_statusCard, 2, 1, Qt::AlignBottom | Qt::AlignHCenter);
+ 
+-  m_pDrawWidget->setLayout(mainLayout);
++  m_pDrawWidget->setLayout(grid);
+ 
+-  auto const OnCountryChanged = [this](storage::CountryId const & countryId)
++  auto const OnCountryChanged = [this](storage::CountryId const & viewCountryId)
+   {
++    storage::CountryId countryId = viewCountryId;
++    if (!storage::IsCountryIdValid(countryId) && !m_pinnedCountry.empty())
++      countryId = m_pinnedCountry;
++
+     m_downloadButton->setVisible(false);
+     m_retryButton->setVisible(false);
+     m_downloadingStatusLabel->setVisible(false);
++    m_downloadProgress->setVisible(false);
++    UpdateStatusCard();
+ 
+     m_lastCountry = countryId;
+     if (!storage::IsCountryIdValid(countryId))
+@@ -483,7 +577,17 @@ void MainWindow::CreateCountryStatusControls()
+     storage.GetNodeAttrs(countryId, attrs);
+     // Like on Android and iOS: only a missing map is shown, its terrain downloads silently.
+     if (attrs.m_present)
++    {
++      if (countryId == m_pinnedCountry)
++        m_pinnedCountry.clear();
+       return;
++    }
++    // Keeps the card in step with whatever the branches below show.
++    struct CardUpdater
++    {
++      MainWindow * m_window;
++      ~CardUpdater() { m_window->UpdateStatusCard(); }
++    } const cardUpdater{this};
+     auto const status = attrs.m_status;
+     auto const countryName = QString::fromStdString(storage.GetNodeLocalName(countryId));
+ 
+@@ -491,14 +595,19 @@ void MainWindow::CreateCountryStatusControls()
+     {
+       m_downloadButton->setVisible(true);
+ 
+-      auto const size = m_dataSizeLocale.formattedDataSize(static_cast<qint64>(attrs.m_downloadSize), 0,
+-                                                           QLocale::DataSizeTraditionalFormat);
++      auto size = m_dataSizeLocale.formattedDataSize(static_cast<qint64>(attrs.m_downloadSize), 0,
++                                                     QLocale::DataSizeTraditionalFormat);
++      // Keep "141 MB" in its own left-to-right run inside Hebrew or Arabic text.
++      if (layoutDirection() == Qt::RightToLeft)
++        size = QChar(0x200E) + size + QChar(0x200E);
+       m_downloadButton->setText(Tr("download_region_with_size").arg(countryName, size));
+     }
+     else if (status == storage::NodeStatus::Downloading || status == storage::NodeStatus::Applying)
+     {
+       m_downloadingStatusLabel->setText(Tr("downloader_process").arg(countryName));
+       m_downloadingStatusLabel->setVisible(true);
++      m_downloadProgress->setValue(0);
++      m_downloadProgress->setVisible(true);
+     }
+     else if (status == storage::NodeStatus::InQueue)
+     {
+@@ -514,6 +623,7 @@ void MainWindow::CreateCountryStatusControls()
+     }
+   };
+ 
++  m_onCountryChanged = OnCountryChanged;
+   GetFramework().SetCurrentCountryChangedListener(OnCountryChanged);
+ 
+   GetFramework().GetStorage().Subscribe(
+@@ -532,9 +642,119 @@ void MainWindow::CreateCountryStatusControls()
+     m_downloadingStatusLabel->setText(
+         Tr("downloading_region_progress")
+             .arg(QString::fromStdString(GetFramework().GetStorage().GetNodeLocalName(countryId)), percent));
++    m_downloadProgress->setValue(static_cast<int>(progress.m_mwmDownloaded * 100 / progress.m_mwmTotal));
++    m_downloadProgress->setVisible(true);
+   });
+ }
+ 
++void MainWindow::UpdateStatusCard()
++{
++  if (!m_statusCard)
++    return;
++  bool const anything =
++      !m_downloadButton->isHidden() || !m_retryButton->isHidden() || !m_downloadingStatusLabel->isHidden();
++  m_statusCard->setVisible(anything && !m_screenshotMode);
++}
++
++void MainWindow::CreateMapOverlay()
++{
++  auto * grid = qobject_cast<QGridLayout *>(m_pDrawWidget->layout());
++  CHECK(grid, ());
++
++  // Search box: top corner, a results dropdown grows under it.
++  auto * searchCard = new QFrame();
++  searchCard->setObjectName("searchCard");
++  searchCard->setFixedWidth(420);
++  auto * searchLayout = new QVBoxLayout(searchCard);
++  searchLayout->setContentsMargins(0, 0, 0, 0);
++  m_searchPanel = new SearchPanel(m_pDrawWidget, searchCard, true /* compact */);
++  searchLayout->addWidget(m_searchPanel);
++  connect(m_searchPanel, &SearchPanel::ResultsShown, searchCard, [searchCard](bool shown)
++  {
++    searchCard->setProperty("expanded", shown);
++    Repolish(searchCard);
++  });
++  grid->addWidget(searchCard, 0, 0, Qt::AlignTop | Qt::AlignLeft);
++
++  auto * findShortcut = new QShortcut(QKeySequence::Find, this);
++  connect(findShortcut, &QShortcut::activated, m_searchPanel, &SearchPanel::FocusEditor);
++
++  // Route chip: shown while a route is planned, one click clears it.
++  m_clearRouteChip = new QPushButton(QIcon(":/modern/route_off.svg"), Tr("clear_route"));
++  m_clearRouteChip->setObjectName("chip");
++  m_clearRouteChip->setCursor(Qt::PointingHandCursor);
++  m_clearRouteChip->setFocusPolicy(Qt::NoFocus);
++  m_clearRouteChip->setVisible(false);
++  connect(m_clearRouteChip, &QPushButton::clicked, this, &MainWindow::OnClearRoute);
++  grid->addWidget(m_clearRouteChip, 0, 1, Qt::AlignTop | Qt::AlignHCenter);
++  auto * routeTimer = new QTimer(this);
++  connect(routeTimer, &QTimer::timeout, this, &MainWindow::UpdateRouteChip);
++  routeTimer->start(500);
++
++  // Main menu: top corner opposite to the search box.
++  auto * menuFab = CreateMapFab(":/modern/menu.svg", Tr("settings"), m_pDrawWidget);
++  auto * mainMenu = new QMenu(menuFab);
++  mainMenu->addAction(QIcon(":/modern/bookmark.svg"), Tr("bookmarks"), this, &MainWindow::OnBookmarksAction);
++#ifndef NO_DOWNLOADER
++  mainMenu->addAction(QIcon(":/modern/download.svg"), Tr("download_maps"), this, &MainWindow::ShowUpdateDialog);
++#endif
++  mainMenu->addSeparator();
++  mainMenu->addAction(QIcon(":/modern/directions.svg"), Tr("routing_settings"), this, &MainWindow::OnRoutingSettings);
++  mainMenu->addAction(QIcon(":/modern/route_off.svg"), Tr("clear_route"), this, &MainWindow::OnClearRoute);
++  mainMenu->addSeparator();
++  mainMenu->addAction(Tr("settings"), this, &MainWindow::OnPreferences);
++  mainMenu->addAction(Tr("about_menu_title"), this, &MainWindow::OnAbout);
++  mainMenu->addSeparator();
++  mainMenu->addAction(Tr("app_exit"), this, &QWidget::close);
++  menuFab->setMenu(mainMenu);
++  menuFab->setPopupMode(QToolButton::InstantPopup);
++  grid->addWidget(menuFab, 0, 2, Qt::AlignTop | Qt::AlignRight);
++
++  // Map controls: layers, zoom and my position stacked in the bottom corner.
++  auto * controls = new QWidget();
++  controls->setAttribute(Qt::WA_TranslucentBackground);
++  auto * column = new QVBoxLayout(controls);
++  column->setContentsMargins(0, 0, 0, 0);
++  column->setSpacing(0);
++
++  auto * layersFab = CreateMapFab(":/modern/layers.svg", Tr("button_layer_subway"), controls);
++  layersFab->setToolTip(Tr("pref_map_style_title"));
++  auto * layersMenu = new QMenu(layersFab);
++  for (QAction * a : m_layers->actions())
++    layersMenu->addAction(a);
++  layersFab->setMenu(layersMenu);
++  layersFab->setPopupMode(QToolButton::InstantPopup);
++  column->addWidget(layersFab);
++  column->addSpacing(12);
++
++  auto * zoomIn = CreateMapFab(":/modern/plus.svg", Tr("zoom_in"), controls);
++  zoomIn->setProperty("role", "zoomIn");
++  zoomIn->setAutoRepeat(true);
++  connect(zoomIn, &QToolButton::clicked, m_pDrawWidget, &common::MapWidget::ScalePlus);
++  column->addWidget(zoomIn);
++  auto * zoomOut = CreateMapFab(":/modern/minus.svg", Tr("zoom_out"), controls);
++  zoomOut->setProperty("role", "zoomOut");
++  zoomOut->setAutoRepeat(true);
++  connect(zoomOut, &QToolButton::clicked, m_pDrawWidget, &common::MapWidget::ScaleMinus);
++  column->addWidget(zoomOut);
++  column->addSpacing(12);
++
++  m_myPositionFab = CreateMapFab(":/modern/my_location.svg", Tr("core_my_position"), controls);
++  connect(m_myPositionFab, &QToolButton::clicked, this, &MainWindow::OnMyPosition);
++  column->addWidget(m_myPositionFab);
++
++  grid->addWidget(controls, 2, 2, Qt::AlignBottom | Qt::AlignRight);
++}
++
++void MainWindow::UpdateRouteChip()
++{
++  if (!m_clearRouteChip)
++    return;
++  bool const hasRoute = GetFramework().GetRoutingManager().GetRoutePointsCount() > 0;
++  if (m_clearRouteChip->isVisible() != hasRoute)
++    m_clearRouteChip->setVisible(hasRoute);
++}
++
+ void MainWindow::OnAbout()
+ {
+   AboutDialog dlg(this);
+@@ -563,6 +783,8 @@ void MainWindow::OnMyPosition()
+ 
+ void MainWindow::OnCreateFeatureClicked()
+ {
++  if (!m_pCreateFeatureAction)
++    return;
+   if (m_pCreateFeatureAction->isChecked())
+   {
+     m_pDrawWidget->ChoosePositionModeEnable();
+@@ -609,6 +831,13 @@ void MainWindow::OnClearSelection()
+ 
+ void MainWindow::OnSearchButtonClicked()
+ {
++  if (m_searchPanel)
++  {
++    m_searchPanel->FocusEditor();
++    return;
++  }
++  if (!m_Docks[kSearchDock])
++    return;
+   if (m_pSearchAction->isChecked())
+     m_Docks[kSearchDock]->show();
+   else
+@@ -809,6 +1038,9 @@ void MainWindow::ShowUpdateDialog()
+ 
+ void MainWindow::CreateSearchBarAndPanel()
+ {
++  // The consumer UI has the floating search box instead of this dock.
++  if (m_consumerUi)
++    return;
+   CreatePanelImpl(kSearchDock, Qt::RightDockWidgetArea, Tr("search"), QKeySequence(), nullptr);
+ 
+   m_Docks[kSearchDock]->setWidget(new SearchPanel(m_pDrawWidget, m_Docks[kSearchDock]));
+@@ -817,6 +1049,12 @@ void MainWindow::CreateSearchBarAndPanel()
+ void MainWindow::CreatePlacePagePanel()
+ {
+   CreatePanelImpl(kPlacePageDock, Qt::LeftDockWidgetArea, Tr("placepage_title"), QKeySequence(), nullptr);
++  if (m_consumerUi)
++  {
++    // A fixed side panel, like a web map's place sheet: closable, not floating or dragged around.
++    m_Docks[kPlacePageDock]->setFeatures(QDockWidget::DockWidgetClosable);
++    m_Docks[kPlacePageDock]->setMinimumWidth(380);
++  }
+ 
+   // Deactivate map selection whenever the panel is hidden (X button on dock, action button, etc.).
+   connect(m_Docks[kPlacePageDock], &QDockWidget::visibilityChanged, this, [this](bool visible)
+diff --git a/qt/mainwindow.hpp b/qt/mainwindow.hpp
+index d879a0645d..0f92a74359 100644
+--- a/qt/mainwindow.hpp
++++ b/qt/mainwindow.hpp
+@@ -13,13 +13,18 @@
+ #include <QtWidgets/QMainWindow>
+ 
+ #include <array>
++#include <functional>
+ #include <memory>
+ #include <string>
+ 
+ class Framework;
+ class QDockWidget;
++class QFrame;
+ class QLabel;
++class QProgressBar;
+ class QPushButton;
++class QToolBar;
++class QToolButton;
+ 
+ namespace place_page
+ {
+@@ -35,6 +40,7 @@ namespace qt
+ {
+ class DrawWidget;
+ class PopupMenuHolder;
++class SearchPanel;
+ struct ScreenshotParams;
+ 
+ class MainWindow
+@@ -52,13 +58,25 @@ public:
+ 
+ private:
+   DrawWidget * m_pDrawWidget = nullptr;
+-  std::array<QDockWidget *, kDockCount> m_Docks;
++  std::array<QDockWidget *, kDockCount> m_Docks{};
+ 
+   QPushButton * m_downloadButton = nullptr;
+   QPushButton * m_retryButton = nullptr;
+   QLabel * m_downloadingStatusLabel = nullptr;
++  QProgressBar * m_downloadProgress = nullptr;
++  QFrame * m_statusCard = nullptr;
++
++  // Consumer (non-developer) UI: floating controls over the map instead of the developer toolbar.
++  bool m_consumerUi = false;
++  QToolBar * m_navBar = nullptr;
++  SearchPanel * m_searchPanel = nullptr;
++  QToolButton * m_myPositionFab = nullptr;
++  QPushButton * m_clearRouteChip = nullptr;
+ 
+   storage::CountryId m_lastCountry;
++  // A map offered on first run; the download card keeps offering it while the view shows no country.
++  storage::CountryId m_pinnedCountry;
++  std::function<void(storage::CountryId const &)> m_onCountryChanged;
+ 
+   std::unique_ptr<location::LocationService> const m_locationService;
+   bool const m_screenshotMode;
+@@ -122,6 +140,9 @@ protected:
+   void CreateSearchBarAndPanel();
+   void CreatePlacePagePanel();
+   void CreateCountryStatusControls();
++  void CreateMapOverlay();
++  void UpdateStatusCard();
++  void UpdateRouteChip();
+ 
+   void SetLayerEnabled(LayerType type, bool enable);
+ 
+diff --git a/qt/place_page_dialog_common.cpp b/qt/place_page_dialog_common.cpp
+index 81be16c909..25c56b3e78 100644
+--- a/qt/place_page_dialog_common.cpp
++++ b/qt/place_page_dialog_common.cpp
+@@ -74,7 +74,10 @@ namespace place_page_dialog
+ QToolBar * createActionToolBar(QWidget * parent, qt::DrawWidget * drawWidget, place_page::Info const & info)
+ {
+   QToolBar * toolBar = new QToolBar(parent);
+-  toolBar->setIconSize(QSize(20, 20));
++  toolBar->setObjectName("placeActions");
++  toolBar->setIconSize(QSize(22, 22));
++  // Labels under the icons, like the action row of a mobile place page.
++  toolBar->setToolButtonStyle(Qt::ToolButtonTextUnderIcon);
+ 
+   m2::PointD const mercator = info.GetMercator();
+ 
+@@ -88,7 +91,7 @@ QToolBar * createActionToolBar(QWidget * parent, qt::DrawWidget * drawWidget, pl
+   QObject::connect(stopAction, &QAction::triggered, parent,
+                    [drawWidget, mercator] { drawWidget->RoutePointFromPlace(RouteMarkType::Intermediate, mercator); });
+ 
+-  QAction * toAction = toolBar->addAction(QIcon(":/navig64/point-finish.png"), qt::Tr("p2p_to_here"));
++  QAction * toAction = toolBar->addAction(QIcon(":/modern/directions.svg"), qt::Tr("p2p_to_here"));
+   toAction->setToolTip(qt::Tr("p2p_to_here"));
+   QObject::connect(toAction, &QAction::triggered, parent,
+                    [drawWidget, mercator] { drawWidget->RoutePointFromPlace(RouteMarkType::Finish, mercator); });
+diff --git a/qt/place_page_dialog_user.cpp b/qt/place_page_dialog_user.cpp
+index 9ca9f4667e..00c8bef9c2 100644
+--- a/qt/place_page_dialog_user.cpp
++++ b/qt/place_page_dialog_user.cpp
+@@ -41,7 +41,8 @@ public:
+   QHLine(QWidget * parent = nullptr) : QFrame(parent)
+   {
+     setFrameShape(QFrame::HLine);
+-    setFrameShadow(QFrame::Sunken);
++    setFrameShadow(QFrame::Plain);
++    setObjectName("ppDivider");
+   }
+ };
+ 
+@@ -57,7 +58,8 @@ PlacePageDialogUser::PlacePageDialogUser(QWidget * parent, qt::DrawWidget * draw
+ 
+     if (!title.empty())
+     {
+-      QLabel * titleLabel = new QLabel(QString::fromStdString("<h1>" + title + "</h1>"));
++      QLabel * titleLabel = new QLabel(QString::fromStdString(title));
++      titleLabel->setObjectName("ppTitle");
+       titleLabel->setWordWrap(true);
+       header->addWidget(titleLabel);
+     }
+@@ -65,6 +67,7 @@ PlacePageDialogUser::PlacePageDialogUser(QWidget * parent, qt::DrawWidget * draw
+     if (auto const subTitle = info.GetPreviewSubtitle(); !subTitle.empty())
+     {
+       QLabel * subtitleLabel = new QLabel(QString::fromStdString(subTitle));
++      subtitleLabel->setObjectName("ppSubtitle");
+       subtitleLabel->setWordWrap(true);
+       header->addWidget(subtitleLabel);
+     }
+@@ -72,6 +75,7 @@ PlacePageDialogUser::PlacePageDialogUser(QWidget * parent, qt::DrawWidget * draw
+     if (auto const & address = info.GetSecondarySubtitle(); !address.empty())
+     {
+       QLabel * addressLabel = new QLabel(QString::fromStdString(address));
++      addressLabel->setObjectName("ppSubtitle");
+       addressLabel->setWordWrap(true);
+       header->addWidget(addressLabel);
+     }
+diff --git a/qt/popup_menu_holder.cpp b/qt/popup_menu_holder.cpp
+index a19ffc32d9..eba0fae2c2 100644
+--- a/qt/popup_menu_holder.cpp
++++ b/qt/popup_menu_holder.cpp
+@@ -31,13 +31,15 @@ QToolButton * PopupMenuHolder::create()
+ 
+ void PopupMenuHolder::setMainIcon(QIcon const & icon)
+ {
+-  m_toolButton->setIcon(icon);
++  if (m_toolButton)
++    m_toolButton->setIcon(icon);
+ }
+ 
+ void PopupMenuHolder::setCurrent(size_t idx)
+ {
+   CHECK_LESS(idx, m_actions.size(), ());
+-  m_toolButton->setIcon(m_actions[idx]->icon());
++  if (m_toolButton)
++    m_toolButton->setIcon(m_actions[idx]->icon());
+ }
+ 
+ void PopupMenuHolder::setChecked(size_t idx, bool checked)
+diff --git a/qt/popup_menu_holder.hpp b/qt/popup_menu_holder.hpp
+index bde088f226..f7a3879203 100644
+--- a/qt/popup_menu_holder.hpp
++++ b/qt/popup_menu_holder.hpp
+@@ -13,7 +13,7 @@ class PopupMenuHolder : public QObject
+ {
+   Q_OBJECT
+ 
+-  QToolButton * m_toolButton;
++  QToolButton * m_toolButton = nullptr;
+ 
+   std::vector<QAction *> m_actions;
+ 
+@@ -39,6 +39,7 @@ public:
+   }
+ 
+   QToolButton * create();
++  std::vector<QAction *> const & actions() const { return m_actions; }
+   void setMainIcon(QIcon const & icon);
+ 
+   void setCurrent(size_t idx);
+diff --git a/qt/res/modern/bookmark.svg b/qt/res/modern/bookmark.svg
+new file mode 100644
+index 0000000000..561c19e2bf
+--- /dev/null
++++ b/qt/res/modern/bookmark.svg
+@@ -0,0 +1 @@
++<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="48" height="48"><path d='M6 3h12v18l-6-4-6 4z' fill='none' stroke='#3C4043' stroke-width='2' stroke-linejoin='round'/></svg>
+diff --git a/qt/res/modern/close.svg b/qt/res/modern/close.svg
+new file mode 100644
+index 0000000000..4943ad3815
+--- /dev/null
++++ b/qt/res/modern/close.svg
+@@ -0,0 +1 @@
++<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="48" height="48"><path d='m6.4 5 5.6 5.6L17.6 5 19 6.4 13.4 12l5.6 5.6-1.4 1.4-5.6-5.6L6.4 19 5 17.6l5.6-5.6L5 6.4z' fill='#5F6368'/></svg>
+diff --git a/qt/res/modern/directions.svg b/qt/res/modern/directions.svg
+new file mode 100644
+index 0000000000..b1904acad1
+--- /dev/null
++++ b/qt/res/modern/directions.svg
+@@ -0,0 +1 @@
++<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="48" height="48"><path d='M12 2.6 21.4 12 12 21.4 2.6 12z' fill='#1A73E8'/><path d='M8.5 15v-3.5a1 1 0 0 1 1-1h3.5V8.5l3.3 3.2-3.3 3.3V12.5h-2.5V15z' fill='#fff'/></svg>
+diff --git a/qt/res/modern/download.svg b/qt/res/modern/download.svg
+new file mode 100644
+index 0000000000..4bc61f735c
+--- /dev/null
++++ b/qt/res/modern/download.svg
+@@ -0,0 +1 @@
++<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="48" height="48"><path d='M11 3h2v9.2l3.3-3.3 1.4 1.4-5.7 5.7-5.7-5.7 1.4-1.4 3.3 3.3z' fill='#3C4043'/><path d='M4 18h16v2H4z' fill='#3C4043'/></svg>
+diff --git a/qt/res/modern/layers.svg b/qt/res/modern/layers.svg
+new file mode 100644
+index 0000000000..0205ef58bb
+--- /dev/null
++++ b/qt/res/modern/layers.svg
+@@ -0,0 +1 @@
++<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="48" height="48"><path d='M12 3 2 8.5 12 14l10-5.5z' fill='#3C4043'/><path d='M4.2 11.8 2 13l10 5.5L22 13l-2.2-1.2L12 16.1z' fill='#3C4043'/></svg>
+diff --git a/qt/res/modern/menu.svg b/qt/res/modern/menu.svg
+new file mode 100644
+index 0000000000..cbe3ab309d
+--- /dev/null
++++ b/qt/res/modern/menu.svg
+@@ -0,0 +1 @@
++<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="48" height="48"><path d='M3 6h18v2H3zM3 11h18v2H3zM3 16h18v2H3z' fill='#3C4043'/></svg>
+diff --git a/qt/res/modern/minus.svg b/qt/res/modern/minus.svg
+new file mode 100644
+index 0000000000..5c964c0ef9
+--- /dev/null
++++ b/qt/res/modern/minus.svg
+@@ -0,0 +1 @@
++<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="48" height="48"><path d='M5 11h14v2H5z' fill='#3C4043'/></svg>
+diff --git a/qt/res/modern/my_location.svg b/qt/res/modern/my_location.svg
+new file mode 100644
+index 0000000000..fee2fe439f
+--- /dev/null
++++ b/qt/res/modern/my_location.svg
+@@ -0,0 +1 @@
++<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="48" height="48"><circle cx='12' cy='12' r='3.2' fill='#1A73E8'/><circle cx='12' cy='12' r='7' fill='none' stroke='#3C4043' stroke-width='2'/><path d='M11 2h2v4h-2zM11 18h2v4h-2zM2 11h4v2H2zM18 11h4v2h-4z' fill='#3C4043'/></svg>
+diff --git a/qt/res/modern/my_location_search.svg b/qt/res/modern/my_location_search.svg
+new file mode 100644
+index 0000000000..5712d9e836
+--- /dev/null
++++ b/qt/res/modern/my_location_search.svg
+@@ -0,0 +1 @@
++<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="48" height="48"><circle cx='12' cy='12' r='7' fill='none' stroke='#1A73E8' stroke-width='2' stroke-dasharray='3 2'/><path d='M11 2h2v4h-2zM11 18h2v4h-2zM2 11h4v2H2zM18 11h4v2h-4z' fill='#1A73E8'/></svg>
+diff --git a/qt/res/modern/plus.svg b/qt/res/modern/plus.svg
+new file mode 100644
+index 0000000000..5ab98211b9
+--- /dev/null
++++ b/qt/res/modern/plus.svg
+@@ -0,0 +1 @@
++<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="48" height="48"><path d='M11 5h2v6h6v2h-6v6h-2v-6H5v-2h6z' fill='#3C4043'/></svg>
+diff --git a/qt/res/modern/route_off.svg b/qt/res/modern/route_off.svg
+new file mode 100644
+index 0000000000..68de406b2b
+--- /dev/null
++++ b/qt/res/modern/route_off.svg
+@@ -0,0 +1 @@
++<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="48" height="48"><circle cx='12' cy='12' r='9' fill='#E8F0FE'/><path d='m8.5 7.1 3.5 3.5 3.5-3.5 1.4 1.4-3.5 3.5 3.5 3.5-1.4 1.4-3.5-3.5-3.5 3.5-1.4-1.4 3.5-3.5-3.5-3.5z' fill='#1A73E8'/></svg>
+diff --git a/qt/res/modern/search.svg b/qt/res/modern/search.svg
+new file mode 100644
+index 0000000000..0320231ae7
+--- /dev/null
++++ b/qt/res/modern/search.svg
+@@ -0,0 +1 @@
++<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="48" height="48"><circle cx='10' cy='10' r='6' fill='none' stroke='#5F6368' stroke-width='2'/><path d='m14.3 15.7 1.4-1.4 5 5-1.4 1.4z' fill='#5F6368'/></svg>
+diff --git a/qt/res/modern/theme.qss b/qt/res/modern/theme.qss
+new file mode 100644
+index 0000000000..6ddffbeb8f
+--- /dev/null
++++ b/qt/res/modern/theme.qss
+@@ -0,0 +1,98 @@
++/* Organic Maps desktop: light, Google-like theme. */
++* { font-size: 10pt; }
++QMainWindow, QDialog { background: #FFFFFF; }
++QToolTip { background: #3C4043; color: #FFFFFF; border: none; border-radius: 4px; padding: 4px 8px; }
++
++/* Floating cards over the map */
++QFrame#searchCard {
++  background: #FFFFFF;
++  border: 1px solid rgba(0, 0, 0, 0.14);
++  border-radius: 24px;
++}
++QFrame#searchCard[expanded="true"] { border-radius: 16px; }
++QFrame#searchCard QLineEdit {
++  border: none; background: transparent; padding: 6px 4px; font-size: 11pt; color: #202124;
++}
++QFrame#searchCard QTableWidget {
++  border: none; border-top: 1px solid #E8EAED; background: #FFFFFF; alternate-background-color: #FFFFFF;
++  selection-background-color: #E8F0FE; selection-color: #202124; outline: 0;
++}
++QFrame#searchCard QTableWidget::item { padding: 6px 4px; border: none; }
++QFrame#searchCard QPushButton { border: none; background: transparent; border-radius: 16px; }
++QFrame#searchCard QPushButton:hover { background: #F1F3F4; }
++QLabel#searchIcon { background: transparent; }
++
++QToolButton#mapFab {
++  background: #FFFFFF; border: 1px solid rgba(0, 0, 0, 0.14); border-radius: 22px;
++  min-width: 42px; min-height: 42px; max-width: 42px; max-height: 42px; padding: 0;
++}
++QToolButton#mapFab:hover { background: #F1F3F4; }
++QToolButton#mapFab:pressed { background: #E8EAED; }
++QToolButton#mapFab::menu-indicator { image: none; width: 0; }
++QToolButton#mapFab[role="zoomIn"] {
++  border-bottom-left-radius: 0; border-bottom-right-radius: 0; border-bottom: none;
++}
++QToolButton#mapFab[role="zoomOut"] { border-top-left-radius: 0; border-top-right-radius: 0; }
++
++QFrame#statusCard {
++  background: #FFFFFF; border: 1px solid rgba(0, 0, 0, 0.14); border-radius: 20px;
++}
++QFrame#statusCard QLabel { color: #202124; background: transparent; padding: 0 6px; }
++
++QPushButton#primary, QDialogButtonBox QPushButton:default {
++  background: #1A73E8; color: #FFFFFF; border: none; border-radius: 18px; padding: 8px 20px; font-weight: 600;
++}
++QPushButton#primary:hover, QDialogButtonBox QPushButton:default:hover { background: #1765CC; }
++QPushButton#chip {
++  background: #FFFFFF; color: #1A73E8; border: 1px solid #DADCE0; border-radius: 16px; padding: 6px 14px; font-weight: 600;
++}
++QPushButton#chip:hover { background: #F1F8FF; }
++
++QPushButton {
++  background: #FFFFFF; color: #1A73E8; border: 1px solid #DADCE0; border-radius: 18px; padding: 7px 18px;
++}
++QPushButton:hover { background: #F1F8FF; }
++QPushButton:disabled { color: #9AA0A6; }
++
++QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox {
++  border: 1px solid #DADCE0; border-radius: 8px; padding: 5px 8px; background: #FFFFFF; color: #202124;
++}
++QLineEdit:focus, QComboBox:focus { border: 2px solid #1A73E8; padding: 4px 7px; }
++
++QMenu {
++  background: #FFFFFF; border: 1px solid #DADCE0; border-radius: 10px; padding: 6px 0;
++}
++QMenu::item { padding: 8px 28px 8px 16px; color: #202124; }
++QMenu::item:selected { background: #F1F3F4; }
++QMenu::separator { height: 1px; background: #E8EAED; margin: 6px 0; }
++QMenu::icon { padding-left: 10px; }
++
++QDockWidget { titlebar-close-icon: url(:/modern/close.svg); }
++QDockWidget::title { background: #FFFFFF; padding: 10px 12px; font-weight: 600; }
++
++QTreeView, QTableView, QListView {
++  border: 1px solid #E8EAED; border-radius: 8px; background: #FFFFFF;
++  selection-background-color: #E8F0FE; selection-color: #202124; alternate-background-color: #F8F9FA;
++}
++QHeaderView::section { background: #F8F9FA; border: none; border-bottom: 1px solid #E8EAED; padding: 6px; color: #5F6368; }
++QProgressBar { border: none; background: #E8EAED; border-radius: 3px; height: 6px; text-align: center; max-height: 6px; }
++QProgressBar::chunk { background: #1A73E8; border-radius: 3px; }
++QScrollBar:vertical { background: transparent; width: 10px; margin: 2px; }
++QScrollBar::handle:vertical { background: #DADCE0; border-radius: 4px; min-height: 24px; }
++QScrollBar::add-line, QScrollBar::sub-line { height: 0; width: 0; }
++QGroupBox { border: 1px solid #E8EAED; border-radius: 8px; margin-top: 14px; padding: 10px; }
++QGroupBox::title { subcontrol-origin: margin; left: 10px; padding: 0 4px; color: #5F6368; }
++
++/* Place page */
++QLabel#ppTitle { font-size: 17pt; font-weight: 600; color: #202124; padding-top: 4px; }
++QLabel#ppSubtitle { color: #5F6368; }
++QFrame#ppDivider { color: #E8EAED; background: #E8EAED; max-height: 1px; border: none; }
++QToolBar#placeActions { border: none; background: transparent; spacing: 4px; padding: 4px 0; }
++QToolBar#placeActions QToolButton {
++  color: #1A73E8; border: 1px solid #DADCE0; border-radius: 12px; padding: 6px 8px; min-width: 64px; background: #FFFFFF;
++}
++QToolBar#placeActions QToolButton:hover { background: #F1F8FF; }
++QToolBar#placeActions QToolButton::menu-indicator { image: none; width: 0; }
++
++/* Search results: one card row per result */
++QFrame#searchCard QTableWidget::item:hover { background: #F1F3F4; }
+diff --git a/qt/res/resources.qrc b/qt/res/resources.qrc
+index fcba6ad092..2ce6bc346d 100644
+--- a/qt/res/resources.qrc
++++ b/qt/res/resources.qrc
+@@ -40,4 +40,19 @@
+         <file>busy.png</file>
+         <file>x.png</file>
+     </qresource>
++    <qresource prefix="/">
++        <file>modern/theme.qss</file>
++        <file>modern/plus.svg</file>
++        <file>modern/minus.svg</file>
++        <file>modern/my_location.svg</file>
++        <file>modern/my_location_search.svg</file>
++        <file>modern/layers.svg</file>
++        <file>modern/download.svg</file>
++        <file>modern/menu.svg</file>
++        <file>modern/search.svg</file>
++        <file>modern/close.svg</file>
++        <file>modern/directions.svg</file>
++        <file>modern/bookmark.svg</file>
++        <file>modern/route_off.svg</file>
++    </qresource>
+ </RCC>
+diff --git a/qt/search_panel.cpp b/qt/search_panel.cpp
+index 50843d6708..4d9c510096 100644
+--- a/qt/search_panel.cpp
++++ b/qt/search_panel.cpp
+@@ -10,6 +10,9 @@
+ #include "base/assert.hpp"
+ 
+ #include <QtCore/QTimer>
++
++#include <algorithm>
++#include <QtGui/QKeyEvent>
+ #include <QtGui/QGuiApplication>
+ #include <QtWidgets/QButtonGroup>
+ #include <QtWidgets/QCheckBox>
+@@ -25,9 +28,10 @@
+ 
+ namespace qt
+ {
+-SearchPanel::SearchPanel(DrawWidget * drawWidget, QWidget * parent)
++SearchPanel::SearchPanel(DrawWidget * drawWidget, QWidget * parent, bool compact)
+   : QWidget(parent)
+   , m_pDrawWidget(drawWidget)
++  , m_compact(compact)
+   , m_clearIcon(":/ui/x.png")
+   , m_busyIcon(":/ui/busy.png")
+   , m_mode(search::Mode::Everywhere)
+@@ -74,16 +78,98 @@ SearchPanel::SearchPanel(DrawWidget * drawWidget, QWidget * parent)
+   connect(m_isCategory, &QCheckBox::toggled, this, &SearchPanel::RunSearch);
+ 
+   QHBoxLayout * requestLayout = new QHBoxLayout();
++  QVBoxLayout * verticalLayout = new QVBoxLayout();
++
++  if (m_compact)
++  {
++    m_clearIcon = QIcon(":/modern/close.svg");
++    groupBox->setVisible(false);
++    m_isCategory->setVisible(false);
++
++    auto * searchIcon = new QLabel(this);
++    searchIcon->setObjectName("searchIcon");
++    searchIcon->setPixmap(QIcon(":/modern/search.svg").pixmap(QSize(20, 20)));
++    requestLayout->setContentsMargins(14, 4, 6, 4);
++    requestLayout->setSpacing(8);
++    requestLayout->addWidget(searchIcon);
++
++    m_pEditor->setPlaceholderText(Tr("search"));
++    m_pEditor->setClearButtonEnabled(false);
++    m_pEditor->installEventFilter(this);
++    m_pClearButton->setFixedSize(32, 32);
++    m_pClearButton->setIconSize(QSize(18, 18));
++
++    m_pTable->setColumnCount(4);
++    m_pTable->setAlternatingRowColors(false);
++    m_pTable->setFocusPolicy(Qt::NoFocus);
++    // Name and address share one two-line cell; the type and address columns stay hidden.
++    m_pTable->setColumnHidden(0, true);
++    m_pTable->setColumnHidden(2, true);
++    m_pTable->horizontalHeader()->setSectionResizeMode(1, QHeaderView::Stretch);
++    m_pTable->horizontalHeader()->setSectionResizeMode(3, QHeaderView::ResizeToContents);
++    m_pTable->verticalHeader()->setSectionResizeMode(QHeaderView::Fixed);
++    m_pTable->verticalHeader()->setDefaultSectionSize(56);
++    m_pTable->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
++    m_pTable->setCursor(Qt::PointingHandCursor);
++    m_pTable->setVisible(false);
++
++    verticalLayout->setContentsMargins(0, 0, 0, 8);
++    verticalLayout->setSpacing(0);
++  }
++
+   requestLayout->addWidget(m_pEditor);
+   requestLayout->addWidget(m_pClearButton);
+-  QVBoxLayout * verticalLayout = new QVBoxLayout();
+-  verticalLayout->addWidget(groupBox);
+-  verticalLayout->addWidget(m_isCategory);
++  if (!m_compact)
++  {
++    verticalLayout->addWidget(groupBox);
++    verticalLayout->addWidget(m_isCategory);
++  }
+   verticalLayout->addLayout(requestLayout);
+   verticalLayout->addWidget(m_pTable);
+   setLayout(verticalLayout);
+ }
+ 
++void SearchPanel::FocusEditor()
++{
++  m_pEditor->setFocus(Qt::ShortcutFocusReason);
++  m_pEditor->selectAll();
++}
++
++void SearchPanel::SetResultsVisible(bool visible)
++{
++  if (!m_compact)
++    return;
++  visible = visible && m_pTable->rowCount() > 0;
++  if (visible)
++  {
++    // Fit the dropdown to its rows, up to the cap set in the constructor.
++    int const rowsHeight = m_pTable->rowCount() * m_pTable->verticalHeader()->defaultSectionSize() + 4;
++    m_pTable->setFixedHeight(std::min(rowsHeight, 380));
++  }
++  if (m_pTable->isVisible() == visible)
++    return;
++  m_pTable->setVisible(visible);
++  emit ResultsShown(visible);
++}
++
++bool SearchPanel::eventFilter(QObject * obj, QEvent * event)
++{
++  if (m_compact && obj == m_pEditor)
++  {
++    if (event->type() == QEvent::FocusIn)
++      SetResultsVisible(true);
++    else if (event->type() == QEvent::KeyPress && static_cast<QKeyEvent *>(event)->key() == Qt::Key_Escape)
++    {
++      if (m_pEditor->text().isEmpty())
++        m_pEditor->clearFocus();
++      else
++        m_pEditor->clear();
++      return true;
++    }
++  }
++  return QWidget::eventFilter(obj, event);
++}
++
+ namespace
+ {
+ QTableWidgetItem * CreateItem(std::string const & s)
+@@ -98,6 +184,7 @@ void SearchPanel::ClearTable()
+ {
+   m_pTable->clear();
+   m_pTable->setRowCount(0);
++  SetResultsVisible(false);
+ }
+ 
+ void SearchPanel::ClearResults()
+@@ -142,9 +229,9 @@ void SearchPanel::OnEverywhereSearchResults(uint64_t timestamp, search::Results
+     {
+       std::pair<uint16_t, uint16_t> const & range = res.GetHighlightRange(r);
+       strHigh.append(name.mid(pos, range.first - pos));
+-      strHigh.append("<font color=\"green\">");
++      strHigh.append(m_compact ? "<b>" : "<font color=\"green\">");
+       strHigh.append(name.mid(range.first, range.second));
+-      strHigh.append("</font>");
++      strHigh.append(m_compact ? "</b>" : "</font>");
+ 
+       pos = range.first + range.second;
+     }
+@@ -152,7 +239,23 @@ void SearchPanel::OnEverywhereSearchResults(uint64_t timestamp, search::Results
+ 
+     int const rowCount = m_pTable->rowCount();
+     m_pTable->insertRow(rowCount);
+-    m_pTable->setCellWidget(rowCount, 1, new QLabel(strHigh));
++    auto * nameLabel = new QLabel(strHigh);
++    if (m_compact)
++    {
++      QString subtitle = QString::fromStdString(res.GetAddress());
++      if (res.GetResultType() == search::Result::Type::Feature)
++      {
++        QString const type = QString::fromStdString(res.GetLocalizedFeatureType());
++        if (!type.isEmpty())
++          subtitle = subtitle.isEmpty() ? type : type + QString::fromUtf8(" \u00B7 ") + subtitle;
++      }
++      nameLabel->setText(QString("<div style=\"color:#202124; font-size:10.5pt;\">%1</div>"
++                                 "<div style=\"color:#5F6368; font-size:9pt;\">%2</div>")
++                             .arg(strHigh, subtitle.toHtmlEscaped()));
++      nameLabel->setContentsMargins(14, 4, 6, 4);
++      nameLabel->setAttribute(Qt::WA_TransparentForMouseEvents);
++    }
++    m_pTable->setCellWidget(rowCount, 1, nameLabel);
+     m_pTable->setItem(rowCount, 2, CreateItem(res.GetAddress()));
+ 
+     bool showDistance = true;
+@@ -172,6 +275,10 @@ void SearchPanel::OnEverywhereSearchResults(uint64_t timestamp, search::Results
+   }
+ 
+   GetFramework().FillSearchResultsMarks(true /* clear */, m_results);
++  if (m_compact)
++  {
++    SetResultsVisible(true);
++  }
+ 
+   if (m_results.IsEndMarker())
+     StopBusyIndicator();
+@@ -288,6 +395,12 @@ void SearchPanel::OnSearchTextChanged(QString const & str)
+ 
+ void SearchPanel::OnReturnPressed()
+ {
++  // Enter in the floating box opens the best result, like a web map does.
++  if (m_compact && m_results.GetCount() > 0)
++  {
++    OnSearchPanelItemClicked(0, 1);
++    return;
++  }
+   // The same as the search button on mobile: apply the search results viewport policy.
+   GetFramework().UpdateViewport(m_results);
+ }
+@@ -330,6 +443,9 @@ void SearchPanel::OnSearchPanelItemClicked(int row, int)
+   {
+     // Select the result without cancelling the search or clearing its marks.
+     GetFramework().SelectSearchResult(m_results[row], true /* animation */);
++    // The floating box folds its dropdown away so the map and the place page are visible.
++    SetResultsVisible(false);
++    m_pEditor->clearFocus();
+   }
+ }
+ 
+diff --git a/qt/search_panel.hpp b/qt/search_panel.hpp
+index 9ea47c4fcb..28ea5ce267 100644
+--- a/qt/search_panel.hpp
++++ b/qt/search_panel.hpp
+@@ -29,6 +29,7 @@ class SearchPanel : public QWidget
+   QPushButton * m_pClearButton;
+   QTimer * m_pAnimationTimer;
+   QCheckBox * m_isCategory;
++  bool m_compact = false;
+ 
+   QIcon m_clearIcon;
+   QPixmap m_busyIcon;
+@@ -43,12 +44,21 @@ class SearchPanel : public QWidget
+   Q_OBJECT
+ 
+ public:
+-  SearchPanel(DrawWidget * drawWidget, QWidget * parent);
++  // |compact| builds the floating "search box" variant: one rounded line with a results
++  // dropdown under it, no mode radios and no category checkbox.
++  SearchPanel(DrawWidget * drawWidget, QWidget * parent, bool compact = false);
++
++  void FocusEditor();
+ 
+   static std::string GetCurrentInputLocale();
+ 
++signals:
++  void ResultsShown(bool shown);
++
+ private:
+   virtual void hideEvent(QHideEvent *);
++  bool eventFilter(QObject * obj, QEvent * event) override;
++  void SetResultsVisible(bool visible);
+ 
+   void RunSearch();
+   void ClearTable();
+diff --git a/qt/translations/he/organicmaps.ts b/qt/translations/he/organicmaps.ts
+index 58bce963bb..551867e4e4 100644
+--- a/qt/translations/he/organicmaps.ts
++++ b/qt/translations/he/organicmaps.ts
+@@ -806,52 +806,52 @@
+ <message id="download_region_with_size">
+ <extracomment>Download button: first placeholder is the region, second is the formatted size.</extracomment>
+ <source>Download %1 (%2)</source>
+-<translation>Download %1 (%2)</translation>
++<translation>הורדת %1 (%2)</translation>
+ </message>
+ <message id="region_queued_for_download">
+ <extracomment>Map download status; %@ is the region name.</extracomment>
+ <source>%1 is queued for download</source>
+-<translation>%1 is queued for download</translation>
++<translation>%1 ממתין להורדה</translation>
+ </message>
+ <message id="retry_region_download">
+ <extracomment>Retry button; %@ is the region name.</extracomment>
+ <source>Retry downloading %1</source>
+-<translation>Retry downloading %1</translation>
++<translation>ניסיון חוזר להוריד את %1</translation>
+ </message>
+ <message id="downloading_region_progress">
+ <extracomment>Map download progress: first placeholder is the region, second is the formatted percentage.</extracomment>
+ <source>Downloading %1 (%2)</source>
+-<translation>Downloading %1 (%2)</translation>
++<translation>מוריד את %1 (%2)</translation>
+ </message>
+ <message id="route_along_track">
+ <extracomment>Route action for a selected track.</extracomment>
+ <source>Route Along Track</source>
+-<translation>Route Along Track</translation>
++<translation>מסלול לאורך המקטע</translation>
+ </message>
+ <message id="copy_link">
+ <extracomment>Copies the selected place link to the clipboard.</extracomment>
+ <source>Copy Link</source>
+-<translation>Copy Link</translation>
++<translation>העתקת קישור</translation>
+ </message>
+ <message id="copy_text">
+ <extracomment>Copies the selected place details to the clipboard.</extracomment>
+ <source>Copy Text</source>
+-<translation>Copy Text</translation>
++<translation>העתקת טקסט</translation>
+ </message>
+ <message id="select_transit_route">
+ <extracomment>Placeholder for the public transport route selector.</extracomment>
+ <source>Select a route…</source>
+-<translation>Select a route…</translation>
++<translation>בחירת קו…</translation>
+ </message>
+ <message id="switch_coordinates_format">
+ <extracomment>Tooltip for cycling coordinate formats.</extracomment>
+ <source>Switch coordinate format</source>
+-<translation>Switch coordinate format</translation>
++<translation>החלפת תבנית הקואורדינטות</translation>
+ </message>
+ <message id="bookmark_color">
+ <extracomment>Bookmark color row label.</extracomment>
+ <source>Bookmark color</source>
+-<translation>Bookmark color</translation>
++<translation>צבע הסימנייה</translation>
+ </message>
+ <message id="heritage_website">
+ <extracomment>Website for the place’s heritage designation.</extracomment>
+@@ -861,29 +861,29 @@
+ <message id="wikipedia_place_title">
+ <extracomment>Wikipedia description dialog title; %@ is the place name.</extracomment>
+ <source>Wikipedia: %1</source>
+-<translation>Wikipedia: %1</translation>
++<translation>ויקיפדיה: %1</translation>
+ </message>
+ <message id="app_exit">
+ <source>Exit</source>
+-<translation>Exit</translation>
++<translation>יציאה</translation>
+ </message>
+ <message id="upload_edits">
+ <source>Upload Edits</source>
+-<translation>Upload Edits</translation>
++<translation>העלאת עריכות</translation>
+ </message>
+ <message id="welcome_to_app">
+ <extracomment>Welcome dialog title. %@ is the application name; Twine converts it to Qt&#x27;s %1.</extracomment>
+ <source>Welcome to %1</source>
+-<translation>Welcome to %1</translation>
++<translation>ברוכים הבאים ל־%1</translation>
+ </message>
+ <message id="looking_for_position">
+ <source>Looking for position…</source>
+-<translation>Looking for position…</translation>
++<translation>מחפש מיקום…</translation>
+ </message>
+ <message id="public_transport">
+ <extracomment>Public transport routing profile, including subway and trains.</extracomment>
+ <source>Public transport</source>
+-<translation>Public transport</translation>
++<translation>תחבורה ציבורית</translation>
+ </message>
+ <message id="bookmarks_mouse_shortcuts_tooltip">
+ <source>Show bookmarks and tracks; use ALT + RMB to add a bookmark</source>
+@@ -891,7 +891,7 @@
+ </message>
+ <message id="intermediate_point">
+ <source>Intermediate point</source>
+-<translation>Intermediate point</translation>
++<translation>נקודת ביניים</translation>
+ </message>
+ <message id="route_point_mouse_shortcut_tooltip">
+ <source>Select mode and use SHIFT + LMB to set point</source>
+@@ -899,7 +899,7 @@
+ </message>
+ <message id="follow_route">
+ <source>Follow route</source>
+-<translation>Follow route</translation>
++<translation>מעקב אחר המסלול</translation>
+ </message>
+ <message id="follow_route_mouse_shortcut_tooltip">
+ <source>Build route and use ALT + LMB to emulate current position</source>
+@@ -907,11 +907,11 @@
+ </message>
+ <message id="clear_route">
+ <source>Clear route</source>
+-<translation>Clear route</translation>
++<translation>ניקוי המסלול</translation>
+ </message>
+ <message id="routing_settings">
+ <source>Routing settings</source>
+-<translation>Routing settings</translation>
++<translation>הגדרות ניווט</translation>
+ </message>
+ <message id="create_feature">
+ <source>Create Feature</source>
+@@ -979,7 +979,7 @@
+ </message>
+ <message id="developer_mode">
+ <source>Developer Mode</source>
+-<translation>Developer Mode</translation>
++<translation>מצב מפתחים</translation>
+ </message>
+ <message id="enable_auto_regeneration_geometry_index">
+ <source>Automatically regenerate the geometry index</source>
+@@ -987,11 +987,11 @@
+ </message>
+ <message id="search_everywhere">
+ <source>Everywhere</source>
+-<translation>Everywhere</translation>
++<translation>בכל מקום</translation>
+ </message>
+ <message id="search_viewport">
+ <source>Viewport</source>
+-<translation>Viewport</translation>
++<translation>באזור המוצג</translation>
+ </message>
+ <message id="category_request">
+ <source>Category request</source>
+@@ -1003,15 +1003,15 @@
+ </message>
+ <message id="downloader_country_column">
+ <source>Country</source>
+-<translation>Country</translation>
++<translation>מדינה</translation>
+ </message>
+ <message id="downloader_status_column">
+ <source>Status</source>
+-<translation>Status</translation>
++<translation>מצב</translation>
+ </message>
+ <message id="downloader_size_column">
+ <source>Size</source>
+-<translation>Size</translation>
++<translation>גודל</translation>
+ </message>
+ <message id="downloader_matched_by_column">
+ <source>Matched by</source>
+@@ -1031,23 +1031,23 @@
+ </message>
+ <message id="update_or_delete_region_confirmation">
+ <source>Do you want to update or delete %1?</source>
+-<translation>Do you want to update or delete %1?</translation>
++<translation>לעדכן או למחוק את %1?</translation>
+ </message>
+ <message id="delete_region_confirmation">
+ <source>Do you want to delete %1?</source>
+-<translation>Do you want to delete %1?</translation>
++<translation>למחוק את %1?</translation>
+ </message>
+ <message id="click_to_download">
+ <source>Click to download</source>
+-<translation>Click to download</translation>
++<translation>לחיצה להורדה</translation>
+ </message>
+ <message id="installed_click_to_delete">
+ <source>Installed (click to delete)</source>
+-<translation>Installed (click to delete)</translation>
++<translation>מותקן (לחיצה למחיקה)</translation>
+ </message>
+ <message id="out_of_date_click_to_update_or_delete">
+ <source>Out of date (click to update or delete)</source>
+-<translation>Out of date (click to update or delete)</translation>
++<translation>לא מעודכן (לחיצה לעדכון או למחיקה)</translation>
+ </message>
+ <message id="bookmark_files_filter">
+ <source>KML, KMZ, GPX, JSON, GeoJSON files (*.kml *.KML *.kmz *.KMZ *.gpx *.GPX *.json *.JSON *.geojson *.GEOJSON)</source>
+@@ -1075,7 +1075,7 @@
+ </message>
+ <message id="bookmarks_exported">
+ <source>Bookmarks successfully exported.</source>
+-<translation>Bookmarks successfully exported.</translation>
++<translation>הסימניות יוצאו בהצלחה.</translation>
+ </message>
+ <message id="bookmarks_export_error">
+ <source>Could not export bookmarks: %1</source>
+@@ -1087,7 +1087,7 @@
+ </message>
+ <message id="cannot_delete_last_bookmark_category">
+ <source>Could not delete the last category.</source>
+-<translation>Could not delete the last category.</translation>
++<translation>אי אפשר למחוק את הקטגוריה האחרונה.</translation>
+ </message>
+ <message id="select_bookmark_item_to_delete">
+ <source>Select a category, bookmark or track to delete.</source>
+@@ -1095,17 +1095,17 @@
+ </message>
+ <message id="unnamed_track">
+ <source>No name</source>
+-<translation>No name</translation>
++<translation>ללא שם</translation>
+ </message>
+ <message id="bookmark_title_with_type">
+ <extracomment>Bookmark tree item or place page title. %@ is the name.</extracomment>
+ <source>%1 (Bookmark)</source>
+-<translation>%1 (Bookmark)</translation>
++<translation>%1 (סימנייה)</translation>
+ </message>
+ <message id="track_title_with_type">
+ <extracomment>Track tree item or place page title. %@ is the name.</extracomment>
+ <source>%1 (Track)</source>
+-<translation>%1 (Track)</translation>
++<translation>%1 (מסלול)</translation>
+ </message>
+ <message id="area_title_with_type">
+ <extracomment>Bookmark tree item title. %@ is the polygon area name.</extracomment>
+@@ -1151,22 +1151,22 @@
+ <message id="placepage_title">
+ <extracomment>Place page dialog window title</extracomment>
+ <source>Place Page</source>
+-<translation>Place Page</translation>
++<translation>פרטי המקום</translation>
+ </message>
+ <message id="placepage_bookmarked_title">
+ <extracomment>Place page dialog window title when the place is a bookmark</extracomment>
+ <source>Place Page (bookmarked)</source>
+-<translation>Place Page (bookmarked)</translation>
++<translation>פרטי המקום (בסימניות)</translation>
+ </message>
+ <message id="placepage_transit_routes">
+ <extracomment>Place page row label listing public transit routes serving this stop</extracomment>
+ <source>Routes</source>
+-<translation>Routes</translation>
++<translation>קווים</translation>
+ </message>
+ <message id="placepage_coordinates">
+ <extracomment>Place page row label showing latitude and longitude</extracomment>
+ <source>Coordinates</source>
+-<translation>Coordinates</translation>
++<translation>קואורדינטות</translation>
+ </message>
+ <message id="choose_start_location">
+ <extracomment>Search field hint and full-screen map point picker title shown while choosing the starting point of a route. Kept short because shortcut and voice-search buttons narrow the field</extracomment>
+@@ -1186,42 +1186,42 @@
+ <message id="routing_mode">
+ <extracomment>Label of the routing profile selector, e.g. driving, walking, cycling.</extracomment>
+ <source>Routing mode</source>
+-<translation>Routing mode</translation>
++<translation>אמצעי תנועה</translation>
+ </message>
+ <message id="show_route_turns">
+ <extracomment>Routing settings checkbox to display turn markers on the map.</extracomment>
+ <source>Show turns</source>
+-<translation>Show turns</translation>
++<translation>הצגת פניות</translation>
+ </message>
+ <message id="remember_routing_settings">
+ <extracomment>Routing settings checkbox to reuse the current settings after restarting the app.</extracomment>
+ <source>Remember these settings for the next session</source>
+-<translation>Remember these settings for the next session</translation>
++<translation>לזכור את ההגדרות האלה לפעם הבאה</translation>
+ </message>
+ <message id="invalid_route_coordinates">
+ <extracomment>Routing error shown when a start or destination coordinate pair cannot be parsed.</extracomment>
+ <source>The start or destination coordinates are invalid.</source>
+-<translation>The start or destination coordinates are invalid.</translation>
++<translation>קואורדינטות המוצא או היעד אינן תקינות.</translation>
+ </message>
+ <message id="fax">
+ <extracomment>Fax number field in the OpenStreetMap editor.</extracomment>
+ <source>Fax</source>
+-<translation>Fax</translation>
++<translation>פקס</translation>
+ </message>
+ <message id="hotel_stars">
+ <extracomment>Hotel star classification field in the OpenStreetMap editor.</extracomment>
+ <source>Stars</source>
+-<translation>Stars</translation>
++<translation>כוכבים</translation>
+ </message>
+ <message id="internet_access">
+ <extracomment>Internet access field in the OpenStreetMap editor.</extracomment>
+ <source>Internet access</source>
+-<translation>Internet access</translation>
++<translation>גישה לאינטרנט</translation>
+ </message>
+ <message id="elevation">
+ <extracomment>Elevation above sea level field in the OpenStreetMap editor.</extracomment>
+ <source>Elevation</source>
+-<translation>Elevation</translation>
++<translation>גובה</translation>
+ </message>
+ <message id="apartment_numbers">
+ <extracomment>Apartment numbers field in the OpenStreetMap address editor.</extracomment>
+@@ -1231,7 +1231,7 @@
+ <message id="height">
+ <extracomment>Object height field in the OpenStreetMap editor.</extracomment>
+ <source>Height</source>
+-<translation>Height</translation>
++<translation>גובה</translation>
+ </message>
+ <message id="religious_denomination">
+ <extracomment>Religious denomination field for a place of worship in the OpenStreetMap editor.</extracomment>
+@@ -1241,7 +1241,7 @@
+ <message id="not_specified">
+ <extracomment>An optional property has no value set, e.g. internet access in the OpenStreetMap editor.</extracomment>
+ <source>Not specified</source>
+-<translation>Not specified</translation>
++<translation>לא צוין</translation>
+ </message>
+ <message id="wired_internet">
+ <extracomment>Internet access option for a wired connection in the OpenStreetMap editor.</extracomment>
+diff --git a/qt/update_dialog.cpp b/qt/update_dialog.cpp
+index c4b9d5bac7..46621e42fb 100644
+--- a/qt/update_dialog.cpp
++++ b/qt/update_dialog.cpp
+@@ -5,6 +5,7 @@
+ #include "storage/storage_defines.hpp"
+ 
+ #include "platform/downloader_defines.hpp"
++#include "platform/settings.hpp"
+ 
+ #include "base/assert.hpp"
+ #include "base/logging.hpp"
+@@ -113,6 +114,23 @@ UpdateDialog::UpdateDialog(QWidget * parent, Framework & framework, QLocale cons
+   inputLayout->addWidget(queryLabel, 1, 0);
+   inputLayout->addWidget(queryEdit, 1, 1);
+ 
++  bool developerMode = false;
++  settings::TryGet(settings::kDeveloperMode, developerMode);
++  if (!developerMode)
++  {
++    // One search field with a hint; the locale override and the match details are developer tools.
++    localeLabel->setVisible(false);
++    localeEdit->setVisible(false);
++    queryLabel->setVisible(false);
++    queryEdit->setPlaceholderText(Tr("search"));
++    queryEdit->setClearButtonEnabled(true);
++    queryEdit->setFocus();
++    m_tree->setColumnHidden(KColumnIndexMatchedBy, true);
++    m_tree->setAlternatingRowColors(true);
++    m_tree->setUniformRowHeights(true);
++    m_tree->setStyleSheet("QTreeView::item { padding: 4px 2px; }");
++  }
++
+   QVBoxLayout * verticalLayout = new QVBoxLayout();
+   verticalLayout->addLayout(inputLayout);
+   verticalLayout->addWidget(m_tree);

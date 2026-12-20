@@ -37,6 +37,19 @@ jobs:
       - name: Checkout submodules
         run: git submodule update --depth 1 --init --recursive --jobs=20
 
+      - name: Checkout this repository's patches
+        uses: actions/checkout@v4
+        with:
+          path: overlay
+
+      - name: Apply UI patches
+        run: |
+          for p in overlay/patches/*.patch; do
+            echo "Applying $p"
+            git apply --whitespace=nowarn "$p"
+          done
+          rm -rf overlay
+
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
