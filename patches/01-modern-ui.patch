@@ -1,5 +1,5 @@
 diff --git a/qt/CMakeLists.txt b/qt/CMakeLists.txt
-index c88583a623..60ad0166d4 100644
+index c88583a623..b4c32d51b0 100644
 --- a/qt/CMakeLists.txt
 +++ b/qt/CMakeLists.txt
 @@ -38,6 +38,8 @@ set(SRC
@@ -11,14 +11,636 @@ index c88583a623..60ad0166d4 100644
    osm_auth_dialog.cpp
    osm_auth_dialog.hpp
    place_page_dialog_common.cpp
-@@ -61,6 +63,7 @@ set(SRC
+@@ -61,6 +63,9 @@ set(SRC
    search_panel.cpp
    search_panel.hpp
    selection.hpp
 +  ui_text.hpp
++  ui_theme.cpp
++  ui_theme.hpp
    update_dialog.cpp
    update_dialog.hpp
  )
+diff --git a/qt/about.cpp b/qt/about.cpp
+index 748fd0bbb4..fe92390be2 100644
+--- a/qt/about.cpp
++++ b/qt/about.cpp
+@@ -1,62 +1,320 @@
+ #include "qt/about.hpp"
+ #include "qt/html_processor.hpp"
++#include "qt/onboarding_dialog.hpp"
+ #include "qt/qt_common/translations.hpp"
++#include "qt/ui_text.hpp"
++#include "qt/ui_theme.hpp"
+ 
+ #include "platform/platform.hpp"
+ #include "platform/preferred_languages.hpp"
+ 
+ #include "base/logging.hpp"
+ 
++#include <algorithm>
++#include <functional>
+ #include <string>
++#include <utility>
+ 
++#include <QtCore/QEasingCurve>
+ #include <QtCore/QFile>
++#include <QtCore/QTimer>
++#include <QtCore/QUrl>
++#include <QtCore/QVariantAnimation>
++#include <QtGui/QClipboard>
++#include <QtGui/QDesktopServices>
++#include <QtGui/QGuiApplication>
+ #include <QtGui/QIcon>
++#include <QtGui/QMouseEvent>
++#include <QtGui/QScreen>
++#include <QtGui/QShowEvent>
++#include <QtGui/QTextDocument>
++#include <QtWidgets/QFrame>
+ #include <QtWidgets/QHBoxLayout>
+ #include <QtWidgets/QLabel>
+-#include <QtWidgets/QMenuBar>
++#include <QtWidgets/QPushButton>
++#include <QtWidgets/QScrollBar>
+ #include <QtWidgets/QTextBrowser>
++#include <QtWidgets/QToolButton>
+ #include <QtWidgets/QVBoxLayout>
+ 
++namespace
++{
++using qt::UiText;
++
++QString AboutIsolate(QString const & text)
++{
++  // LEFT-TO-RIGHT ISOLATE ... POP DIRECTIONAL ISOLATE: a version or a URL keeps its order in Hebrew text.
++  return QChar(0x2066) + text + QChar(0x2069);
++}
++
++/// The version without the "-dirty" marker of a build from a modified tree.
++QString AboutVersion()
++{
++  QString version = QString::fromStdString(GetPlatform().Version());
++  version.remove(QStringLiteral("-dirty"));
++  return version;
++}
++
++/// A clickable header row of a collapsible card.
++class AboutClickRow : public QFrame
++{
++public:
++  AboutClickRow(QWidget * parent, std::function<void()> onClick) : QFrame(parent), m_onClick(std::move(onClick))
++  {
++    setObjectName("aboutRow");
++    setProperty("clickable", true);
++    setCursor(Qt::PointingHandCursor);
++  }
++
++protected:
++  void mouseReleaseEvent(QMouseEvent * event) override
++  {
++    if (event->button() == Qt::LeftButton && rect().contains(event->position().toPoint()) && m_onClick)
++      m_onClick();
++    QFrame::mouseReleaseEvent(event);
++  }
++
++private:
++  std::function<void()> m_onClick;
++};
++
++QFrame * MakeAboutInfoRow(QWidget * parent, QString const & icon, QColor const & hue, QLabel * text)
++{
++  auto * row = new QFrame(parent);
++  row->setObjectName("aboutRow");
++  auto * layout = new QHBoxLayout(row);
++  layout->setContentsMargins(12, 10, 12, 10);
++  layout->setSpacing(14);
++  layout->addWidget(new qt::ui::IconBadge(icon, hue, 36, row), 0, Qt::AlignTop);
++  text->setParent(row);
++  text->setWordWrap(true);
++  layout->addWidget(text, 1);
++  return row;
++}
++
++QString BuildAboutStyleSheet()
++{
++  qt::UiColorSet const & c = qt::UiColors();
++  bool const dark = qt::IsDarkUi();
++  QString sheet = QStringLiteral(R"(
++QDialog#aboutDialog { background: @window; }
++QWidget#aboutHero QLabel { background: transparent; }
++QWidget#aboutHero QLabel#aboutLogo { background: #FFFFFF; border-radius: 44px; }
++QWidget#aboutHero QLabel#aboutName { color: #FFFFFF; font-size: 21pt; font-weight: 700; }
++QWidget#aboutHero QLabel#aboutTagline { color: rgba(255, 255, 255, 230); font-size: 10.5pt; }
++QToolButton#aboutVersion {
++  background: rgba(255, 255, 255, 46); color: #FFFFFF; border: 1px solid rgba(255, 255, 255, 70);
++  border-radius: 15px; padding: 5px 14px; font-size: 9.5pt; font-weight: 600;
++}
++QToolButton#aboutVersion:hover { background: rgba(255, 255, 255, 76); }
++QToolButton#aboutVersion:pressed { background: rgba(255, 255, 255, 100); }
++QToolButton#aboutClose {
++  background: rgba(255, 255, 255, 40); border: none; border-radius: 18px;
++  min-width: 36px; min-height: 36px; max-width: 36px; max-height: 36px; padding: 0;
++}
++QToolButton#aboutClose:hover { background: rgba(255, 255, 255, 72); }
++
++QWidget#aboutBody { background: @window; }
++QFrame#aboutCard { background: @surface; border: 1px solid @border; border-radius: 18px; }
++QFrame#aboutRow { background: transparent; border: none; border-radius: 12px; }
++QFrame#aboutRow[clickable="true"]:hover { background: @raised; }
++QLabel#aboutText { color: @text; font-size: 10.5pt; background: transparent; }
++QLabel#aboutSmall { color: @secondary; font-size: 9pt; background: transparent; }
++QLabel#aboutRowTitle { color: @text; font-size: 10.5pt; background: transparent; }
++QLabel#aboutRowSubtitle { color: @secondary; font-size: 9pt; background: transparent; }
++QFrame#aboutDivider { background: @divider; border: none; }
++QTextBrowser#aboutLicenses {
++  background: @sunken; color: @text; border: none; border-radius: 12px; padding: 6px 10px;
++  selection-background-color: @selection;
++}
++QTextBrowser#aboutLicenses QScrollBar:vertical { background: transparent; width: 10px; margin: 4px 2px; }
++QTextBrowser#aboutLicenses QScrollBar::handle:vertical { background: @handle; border-radius: 3px; min-height: 36px; }
++QTextBrowser#aboutLicenses QScrollBar::add-line, QTextBrowser#aboutLicenses QScrollBar::sub-line { height: 0; width: 0; }
++QTextBrowser#aboutLicenses QScrollBar::add-page, QTextBrowser#aboutLicenses QScrollBar::sub-page { background: transparent; }
++
++QFrame#aboutFooter { background: @window; border: none; border-top: 1px solid @divider; }
++QPushButton#aboutLink {
++  background: transparent; color: @accent; border: none; border-radius: 18px; padding: 8px 14px; font-weight: 600;
++}
++QPushButton#aboutLink:hover { background: @linkHover; }
++QPushButton#aboutDone {
++  background: @accent; color: @accentText; border: none; border-radius: 19px; padding: 9px 30px;
++  font-size: 10.5pt; font-weight: 600; min-height: 20px;
++}
++QPushButton#aboutDone:hover { background: @accentHover; }
++QPushButton#aboutDone:focus { outline: none; }
++)");
++  std::pair<char const *, QString> const tokens[] = {
++      {"@window", qt::CssColor(c.window)},
++      {"@surface", qt::CssColor(c.surface)},
++      {"@raised", qt::CssColor(dark ? QColor(0x35363A) : QColor(0xF8F9FA))},
++      {"@sunken", qt::CssColor(dark ? QColor(0x202124) : QColor(0xF8F9FA))},
++      {"@border", qt::CssColor(c.border)},
++      {"@divider", qt::CssColor(c.divider)},
++      {"@text", qt::CssColor(c.text)},
++      {"@secondary", qt::CssColor(c.textSecondary)},
++      {"@accentText", qt::CssColor(c.accentText)},
++      {"@accentHover", qt::CssColor(dark ? QColor(0xAECBFA) : QColor(0x1765CC))},
++      {"@accent", qt::CssColor(c.accent)},
++      {"@linkHover", qt::CssColor(dark ? QColor(138, 180, 248, 30) : QColor(0xF1F8FF))},
++      {"@selection", qt::CssColor(dark ? QColor(138, 180, 248, 60) : QColor(0xD2E3FC))},
++      {"@handle", qt::CssColor(dark ? QColor(0x5F6368) : QColor(0xDADCE0))}};
++  for (auto const & [token, value] : tokens)
++    sheet.replace(QLatin1String(token), value);
++  return sheet;
++}
++}  // namespace
++
+ AboutDialog::AboutDialog(QWidget * parent)
+   : QDialog(parent,
+             Qt::WindowTitleHint | Qt::WindowSystemMenuHint | Qt::WindowMaximizeButtonHint | Qt::WindowCloseButtonHint)
+ {
++  setObjectName("aboutDialog");
+   QIcon icon(":/ui/logo.png");
+   setWindowIcon(icon);
+   setWindowTitle(qt::Tr("about_menu_title"));
+ 
+-  QLabel * labelIcon = new QLabel();
+-  labelIcon->setPixmap(icon.pixmap(128));
+-
+-  Platform & platform = GetPlatform();
++  qreal const dpr = devicePixelRatioF();
++  auto * root = new QVBoxLayout(this);
++  root->setContentsMargins(0, 0, 0, 0);
++  root->setSpacing(0);
+ 
+-  QVBoxLayout * versionBox = new QVBoxLayout();
+-  versionBox->addWidget(new QLabel(QCoreApplication::applicationName()));
+-  QLabel * versionLabel = new QLabel(qt::Tr("version").arg(QString::fromStdString(platform.Version())));
+-  versionLabel->setTextInteractionFlags(Qt::TextSelectableByMouse);
+-  versionBox->addWidget(versionLabel);
+-#ifdef OMIM_OS_WINDOWS
+-  auto const licenseDir = QCoreApplication::applicationDirPath() + "/licenses/LICENSES/Windows/";
+-  if (QFile::exists(licenseDir + "LGPL-3.0-only.txt"))
++  // Hero: logo, name, tagline and the version chip on the brand gradient. ---------------------------------
++  auto * hero =
++      new qt::ui::GradientBanner({QColor(0x1E8E3E), QColor(0x12A4AF), QColor(0x1A73E8)}, /* drift */ true, this);
++  hero->setObjectName("aboutHero");
+   {
+-    auto * qtNotice = new QLabel(
+-        qt::Tr("qt_license_notice")
+-            .arg("licenses/LICENSES/Windows/LGPL-3.0-only.txt", "licenses/LICENSES/Windows/GPL-3.0-only.txt"));
+-    qtNotice->setWordWrap(true);
+-    versionBox->addWidget(qtNotice);
++    auto * layout = new QVBoxLayout(hero);
++    layout->setContentsMargins(18, 14, 14, 22);
++    layout->setSpacing(0);
++
++    auto * top = new QHBoxLayout();
++    top->addStretch(1);
++    auto * closeX = new QToolButton(hero);
++    closeX->setObjectName("aboutClose");
++    closeX->setIcon(QIcon(qt::dialogs::TintedIcon(":/modern/close.svg", Qt::white, 20, dpr)));
++    closeX->setIconSize(QSize(20, 20));
++    closeX->setCursor(Qt::PointingHandCursor);
++    closeX->setToolTip(qt::Tr("close"));
++    closeX->setFocusPolicy(Qt::NoFocus);
++    connect(closeX, &QToolButton::clicked, this, &QDialog::accept);
++    top->addWidget(closeX);
++    layout->addLayout(top);
++
++    // The logo folds away while the licenses are open on a short screen.
++    m_heroLogo = new QWidget(hero);
++    {
++      auto * logoLayout = new QVBoxLayout(m_heroLogo);
++      logoLayout->setContentsMargins(0, 0, 0, 12);
++      auto * logo = new QLabel(m_heroLogo);
++      logo->setObjectName("aboutLogo");
++      logo->setFixedSize(88, 88);
++      logo->setAlignment(Qt::AlignCenter);
++      logo->setPixmap(icon.pixmap(QSize(64, 64), dpr));
++      logoLayout->addWidget(logo, 0, Qt::AlignHCenter);
++    }
++    layout->addWidget(m_heroLogo);
++
++    auto * name = new QLabel(QCoreApplication::applicationName(), hero);
++    name->setObjectName("aboutName");
++    name->setAlignment(Qt::AlignCenter);
++    layout->addWidget(name);
++    layout->addSpacing(2);
++
++    auto * tagline = new QLabel(UiText("מפות אופליין שמכבדות את הפרטיות שלך", "Offline maps that respect your privacy"),
++                                hero);
++    tagline->setObjectName("aboutTagline");
++    tagline->setAlignment(Qt::AlignCenter);
++    tagline->setWordWrap(true);
++    layout->addWidget(tagline);
++    layout->addSpacing(14);
++
++    QString const version = AboutVersion();
++    QString const chipText = UiText("גרסה %1", "Version %1").arg(AboutIsolate(version));
++    auto * chip = new QToolButton(hero);
++    chip->setObjectName("aboutVersion");
++    chip->setText(chipText);
++    chip->setIcon(QIcon(qt::dialogs::TintedIcon(":/modern/about_copy.svg", Qt::white, 16, dpr)));
++    chip->setIconSize(QSize(16, 16));
++    chip->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
++    chip->setCursor(Qt::PointingHandCursor);
++    chip->setToolTip(UiText("העתקת מספר הגרסה", "Copy the version"));
++    chip->setFocusPolicy(Qt::TabFocus);
++    connect(chip, &QToolButton::clicked, this, [chip, version, chipText]()
++    {
++      if (auto * clipboard = QGuiApplication::clipboard())
++        clipboard->setText(version);
++      chip->setText(UiText("הועתק ✓", "Copied ✓"));
++      QTimer::singleShot(1600, chip, [chip, chipText]() { chip->setText(chipText); });
++    });
++    layout->addWidget(chip, 0, Qt::AlignHCenter);
+   }
++  root->addWidget(hero);
++
++  // Body: what the app is, the map data attribution, then the licenses. ------------------------------------
++  auto * body = new QWidget(this);
++  body->setObjectName("aboutBody");
++  auto * bodyLayout = new QVBoxLayout(body);
++  bodyLayout->setContentsMargins(20, 18, 20, 16);
++  bodyLayout->setSpacing(12);
++
++  auto * infoCard = new QFrame(body);
++  infoCard->setObjectName("aboutCard");
++  {
++    auto * layout = new QVBoxLayout(infoCard);
++    layout->setContentsMargins(6, 6, 6, 6);
++    layout->setSpacing(0);
++
++    auto * description = new QLabel(
++        UiText("אפליקציית מפות חינמית בקוד פתוח, בלי פרסומות ובלי מעקב. המפות שהורדת עובדות גם בלי חיבור לאינטרנט.",
++               "A free, open-source maps app with no ads and no tracking. The maps you download work without an "
++               "internet connection."));
++    description->setObjectName("aboutText");
++    layout->addWidget(MakeAboutInfoRow(infoCard, ":/modern/about_shield.svg", QColor(0x1E8E3E), description));
++
++    auto * divider = new QFrame(infoCard);
++    divider->setObjectName("aboutDivider");
++    divider->setFixedHeight(1);
++    auto * dividerHolder = new QWidget(infoCard);
++    auto * dividerLayout = new QHBoxLayout(dividerHolder);
++    bool const rtl = infoCard->isRightToLeft();
++    dividerLayout->setContentsMargins(rtl ? 12 : 62, 0, rtl ? 62 : 12, 0);
++    dividerLayout->addWidget(divider);
++    layout->addWidget(dividerHolder);
++
++    auto * attribution = new QLabel(
++        UiText("נתוני המפה © תורמי %1, ברישיון %2", "Map data © %1 contributors, %2")
++            .arg(QStringLiteral("<a href=\"https://www.openstreetmap.org/\">OpenStreetMap</a>"),
++                 AboutIsolate(QStringLiteral("<a href=\"http://opendatacommons.org/licenses/odbl/\">ODbL</a>"))));
++    attribution->setObjectName("aboutText");
++    attribution->setTextFormat(Qt::RichText);
++    attribution->setOpenExternalLinks(true);
++    attribution->setTextInteractionFlags(Qt::TextBrowserInteraction);
++    layout->addWidget(MakeAboutInfoRow(infoCard, ":/modern/dlg_map.svg", QColor(0x1A73E8), attribution));
++
++#ifdef OMIM_OS_WINDOWS
++    auto const licenseDir = QCoreApplication::applicationDirPath() + "/licenses/LICENSES/Windows/";
++    if (QFile::exists(licenseDir + "LGPL-3.0-only.txt"))
++    {
++      auto * qtNotice = new QLabel(
++          qt::Tr("qt_license_notice")
++              .arg(AboutIsolate("licenses/LICENSES/Windows/LGPL-3.0-only.txt"),
++                   AboutIsolate("licenses/LICENSES/Windows/GPL-3.0-only.txt")));
++      qtNotice->setObjectName("aboutSmall");
++      qtNotice->setTextInteractionFlags(Qt::TextSelectableByMouse);
++      layout->addWidget(MakeAboutInfoRow(infoCard, ":/modern/about_license.svg", QColor(0x5F6368), qtNotice));
++    }
+ #endif
++  }
++  bodyLayout->addWidget(infoCard);
++
+   // TODO: insert maps data version.
+   // versionBox->addWidget(new QLabel(QString("Data: ") + DESIGNER_DATA_VERSION));
+ 
+-  QHBoxLayout * hBox = new QHBoxLayout();
+-  hBox->addWidget(labelIcon);
+-  hBox->addLayout(versionBox);
+-
+   std::string aboutText;
+   try
+   {
+-    ReaderPtr<Reader> reader = platform.GetReader("copyright.html");
++    ReaderPtr<Reader> reader = GetPlatform().GetReader("copyright.html");
+     reader.ReadAsString(aboutText);
+   }
+   catch (RootException const & ex)
+@@ -66,20 +324,217 @@ AboutDialog::AboutDialog(QWidget * parent)
+ 
+   if (!aboutText.empty())
+   {
+-    QTextBrowser * aboutTextBrowser = new QTextBrowser();
+-    aboutTextBrowser->setReadOnly(true);
+-    aboutTextBrowser->setOpenLinks(true);
+-    aboutTextBrowser->setOpenExternalLinks(true);
+-    RemovePTagsWithNonMatchedLanguages(languages::GetCurrentTwine(), aboutText);
+-    aboutTextBrowser->setText(aboutText.c_str());
+-
+-    QVBoxLayout * vBox = new QVBoxLayout();
+-    vBox->addLayout(hBox);
+-    vBox->addWidget(aboutTextBrowser);
+-    setLayout(vBox);
++    // Keep the paragraphs of the interface language, or the English ones when the notices have no such
++    // translation (otherwise every translated paragraph, the map data credit included, would be dropped).
++    std::string lang = languages::GetCurrentTwine();
++    if (aboutText.find("lang=\"" + lang + "\"") == std::string::npos)
++      lang = "en";
++    RemovePTagsWithNonMatchedLanguages(lang, aboutText);
++    m_licensesHtml = QString::fromUtf8(aboutText.c_str());
++
++    auto * licensesCard = new QFrame(body);
++    licensesCard->setObjectName("aboutCard");
++    auto * cardLayout = new QVBoxLayout(licensesCard);
++    cardLayout->setContentsMargins(6, 6, 6, 6);
++    cardLayout->setSpacing(0);
++
++    auto * headerRow = new AboutClickRow(licensesCard, [this]() { SetLicensesExpanded(!m_expanded); });
++    headerRow->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Fixed);
++    {
++      auto * layout = new QHBoxLayout(headerRow);
++      layout->setContentsMargins(12, 10, 12, 10);
++      layout->setSpacing(14);
++      layout->addWidget(new qt::ui::IconBadge(":/modern/about_license.svg", QColor(0x9334E6), 36, headerRow));
++      auto * texts = new QVBoxLayout();
++      texts->setSpacing(1);
++      auto * title = new QLabel(UiText("רישיונות וקרדיטים", "Licenses and credits"), headerRow);
++      title->setObjectName("aboutRowTitle");
++      auto * subtitle = new QLabel(UiText("Apache-2.0 והודעות של פרויקטים בקוד פתוח שבהם נעשה שימוש",
++                                          "Apache-2.0 and the notices of the open-source projects we use"),
++                                   headerRow);
++      subtitle->setObjectName("aboutRowSubtitle");
++      // One short line: word wrap would make the row reserve a second line it does not need.
++      subtitle->setWordWrap(false);
++      texts->addWidget(title);
++      texts->addWidget(subtitle);
++      layout->addLayout(texts, 1);
++      auto * chevron = new qt::ui::ExpandChevron(headerRow);
++      m_licensesChevron = chevron;
++      layout->addWidget(chevron);
++    }
++    cardLayout->addWidget(headerRow);
++
++    m_licensesBody = new QWidget(licensesCard);
++    {
++      auto * layout = new QVBoxLayout(m_licensesBody);
++      layout->setContentsMargins(6, 4, 6, 6);
++      m_licenses = new QTextBrowser(m_licensesBody);
++      m_licenses->setObjectName("aboutLicenses");
++      m_licenses->setReadOnly(true);
++      m_licenses->setOpenLinks(true);
++      m_licenses->setOpenExternalLinks(true);
++      // The notices are English (or another left-to-right language) whatever the interface language is.
++      m_licenses->setLayoutDirection(Qt::LeftToRight);
++      m_licenses->setMinimumHeight(1);
++      m_licenses->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Ignored);
++      layout->addWidget(m_licenses);
++    }
++    m_licensesBody->setVisible(false);
++    cardLayout->addWidget(m_licensesBody, 1);
++    bodyLayout->addWidget(licensesCard, 1);
+   }
+   else
+-    setLayout(hBox);
++  {
++    bodyLayout->addStretch(1);
++  }
++  root->addWidget(body, 1);
++
++  // Footer: the website and Close. -------------------------------------------------------------------------
++  auto * footer = new QFrame(this);
++  footer->setObjectName("aboutFooter");
++  {
++    auto * layout = new QHBoxLayout(footer);
++    layout->setContentsMargins(16, 12, 20, 14);
++    layout->setSpacing(10);
++    QString const site = qt::Tr("translated_om_site_url");
++    QUrl const siteUrl(site);
++    if (siteUrl.isValid() && siteUrl.scheme().startsWith(QLatin1String("http")))
++    {
++      auto * link = new QPushButton(AboutIsolate(siteUrl.host()), footer);
++      link->setObjectName("aboutLink");
++      link->setCursor(Qt::PointingHandCursor);
++      link->setProperty("iconPath", QStringLiteral(":/modern/dlg_map.svg"));
++      link->setIconSize(QSize(18, 18));
++      connect(link, &QPushButton::clicked, this, [siteUrl]() { QDesktopServices::openUrl(siteUrl); });
++      layout->addWidget(link);
++    }
++    layout->addStretch(1);
++    auto * done = new QPushButton(qt::Tr("close"), footer);
++    done->setObjectName("aboutDone");
++    done->setCursor(Qt::PointingHandCursor);
++    done->setDefault(true);
++    connect(done, &QPushButton::clicked, this, &QDialog::accept);
++    layout->addWidget(done);
++  }
++  root->addWidget(footer);
++
++  ApplyAboutStyle();
++  connect(&qt::UiThemeEvents(), &qt::UiThemeSignals::themeChanged, this, [this](bool) { ApplyAboutStyle(); });
+ 
+-  adjustSize();
++  setMinimumWidth(460);
++  int const width = 540;
++  // Word-wrapped texts: ask for the height at the real width, the plain size hint is taken at another one.
++  int const height = layout()->hasHeightForWidth() ? layout()->totalHeightForWidth(width) : sizeHint().height();
++  resize(width, height);
++  m_collapsedHeight = height;
++}
++
++void AboutDialog::ApplyAboutStyle()
++{
++  setStyleSheet(BuildAboutStyleSheet());
++  qt::UiColorSet const & c = qt::UiColors();
++  for (auto * button : findChildren<QPushButton *>("aboutLink"))
++    button->setIcon(QIcon(qt::dialogs::TintedIcon(button->property("iconPath").toString(), c.accent, 18,
++                                                  devicePixelRatioF())));
++  if (m_licenses && !m_licensesHtml.isEmpty())
++  {
++    // Qt's rich text ignores the page's CSS variables: give the notices the theme's colors.
++    m_licenses->document()->setDefaultStyleSheet(
++        QStringLiteral("body { color: %1; } h1, h2, h3, h4, strong { color: %2; } a { color: %3; }")
++            .arg(qt::CssColor(c.textSecondary), qt::CssColor(c.text), qt::CssColor(c.accent)));
++    int const scroll = m_licenses->verticalScrollBar() ? m_licenses->verticalScrollBar()->value() : 0;
++    m_licenses->setHtml(m_licensesHtml);
++    if (m_licenses->verticalScrollBar())
++      m_licenses->verticalScrollBar()->setValue(scroll);
++  }
++  for (QWidget * child : findChildren<QWidget *>())
++    child->update();
++}
++
++void AboutDialog::FitToScreen()
++{
++  QWidget const * anchor = parentWidget() ? parentWidget()->window() : nullptr;
++  QScreen const * screen = anchor ? anchor->screen() : this->screen();
++  if (!screen)
++    return;
++  QRect const avail = screen->availableGeometry();
++  QRect const frame = frameGeometry();
++  QPoint const center = anchor ? anchor->frameGeometry().center() : avail.center();
++  QPoint topLeft(center.x() - frame.width() / 2, center.y() - frame.height() / 2);
++  topLeft.setX(std::clamp(topLeft.x(), avail.left(), std::max(avail.left(), avail.right() - frame.width() + 1)));
++  topLeft.setY(std::clamp(topLeft.y(), avail.top(), std::max(avail.top(), avail.bottom() - frame.height() + 1)));
++  move(topLeft);
++}
++
++void AboutDialog::showEvent(QShowEvent * event)
++{
++  QDialog::showEvent(event);
++  if (m_shown)
++    return;
++  m_shown = true;
++  m_collapsedHeight = height();
++  FitToScreen();
++  QTimer::singleShot(0, this, [this]() { FitToScreen(); });
++}
++
++void AboutDialog::SetLicensesExpanded(bool expanded)
++{
++  if (!m_licensesBody || expanded == m_expanded)
++    return;
++  m_expanded = expanded;
++  static_cast<qt::ui::ExpandChevron *>(m_licensesChevron)->SetExpanded(expanded);
++
++  QScreen const * screen = this->screen();
++  QRect const avail = screen ? screen->availableGeometry() : QRect(0, 0, 1024, 700);
++  QRect const frame = frameGeometry();
++  QRect const start = geometry();
++  int const frameTop = start.top() - frame.top();
++  int const frameExtra = frame.height() - start.height();
++
++  // On a short screen the logo makes room for the notices.
++  bool const compact = expanded && avail.height() < 900;
++  if (m_heroLogo && compact == m_heroLogo->isVisible())
++    qt::ui::AnimateExpand(m_heroLogo, !compact, 260);
++
++  int targetHeight = m_collapsedHeight;
++  if (expanded)
++  {
++    targetHeight = std::min(m_collapsedHeight + 360, avail.height() - frameExtra);
++    m_licensesBody->setVisible(true);
++    if (m_licenses && m_licenses->verticalScrollBar())
++      m_licenses->verticalScrollBar()->setValue(0);
++  }
++  // Grow around the middle, but stay on the screen.
++  int top = start.center().y() - targetHeight / 2;
++  top = std::clamp(top, avail.top() + frameTop,
++                   std::max(avail.top() + frameTop, avail.bottom() + 1 - (frameExtra - frameTop) - targetHeight));
++  QRect const target(start.left(), top, start.width(), targetHeight);
++
++  if (!m_resize)
++  {
++    m_resize = new QVariantAnimation(this);
++    m_resize->setDuration(260);
++    m_resize->setEasingCurve(QEasingCurve::OutCubic);
++    connect(m_resize, &QVariantAnimation::valueChanged, this,
++            [this](QVariant const & v) { setGeometry(v.toRect()); });
++    connect(m_resize, &QVariantAnimation::finished, this, [this]()
++    {
++      if (!m_expanded && m_licensesBody)
++      {
++        m_licensesBody->setVisible(false);
++        // The body's margins kept the window a little taller during the animation.
++        QTimer::singleShot(0, this, [this]()
++        {
++          if (!m_expanded)
++            resize(width(), m_collapsedHeight);
++        });
++      }
++      else if (m_expanded && m_licenses && m_licenses->verticalScrollBar())
++        m_licenses->verticalScrollBar()->setValue(0);
++    });
++  }
++  m_resize->stop();
++  m_resize->setStartValue(start);
++  m_resize->setEndValue(target);
++  m_resize->start();
+ }
+diff --git a/qt/about.hpp b/qt/about.hpp
+index ab752d577a..cddfa7029c 100644
+--- a/qt/about.hpp
++++ b/qt/about.hpp
+@@ -1,12 +1,36 @@
+ #pragma once
+ 
++#include <QtCore/QString>
+ #include <QtWidgets/QApplication>
+ #include <QtWidgets/QDialog>
+ 
++class QTextBrowser;
++class QVariantAnimation;
++
+ class AboutDialog : public QDialog
+ {
+   Q_OBJECT
+ 
+ public:
+   explicit AboutDialog(QWidget * parent);
++
++protected:
++  void showEvent(QShowEvent * event) override;
++
++private:
++  /// Re-sets the dialog stylesheet and the licenses text colors from the current theme.
++  void ApplyAboutStyle();
++  /// Opens or closes the licenses and credits, growing or shrinking the window around them.
++  void SetLicensesExpanded(bool expanded);
++  void FitToScreen();
++
++  QWidget * m_heroLogo = nullptr;
++  QWidget * m_licensesBody = nullptr;
++  QWidget * m_licensesChevron = nullptr;
++  QTextBrowser * m_licenses = nullptr;
++  QVariantAnimation * m_resize = nullptr;
++  QString m_licensesHtml;
++  int m_collapsedHeight = 0;
++  bool m_expanded = false;
++  bool m_shown = false;
+ };
 diff --git a/qt/bookmark_dialog.cpp b/qt/bookmark_dialog.cpp
 index 13a148d04c..5f195d373c 100644
 --- a/qt/bookmark_dialog.cpp
@@ -1379,10 +2001,18 @@ index c1d826f889..68a299a2fd 100644
    void VisualizeMwmsBordersInRect(m2::RectD const & rect, bool withVertices, bool fromPackedPolygon, bool boundingBox);
  
 diff --git a/qt/main.cpp b/qt/main.cpp
-index 499cb5bd19..f5347d08d8 100644
+index 499cb5bd19..406ede9301 100644
 --- a/qt/main.cpp
 +++ b/qt/main.cpp
-@@ -24,6 +24,8 @@
+@@ -5,6 +5,7 @@
+ 
+ #include "qt/qt_common/helpers.hpp"
+ #include "qt/qt_common/translations.hpp"
++#include "qt/ui_theme.hpp"
+ 
+ #include "map/framework.hpp"
+ 
+@@ -24,6 +25,8 @@
  
  #include <QObject>
  #include <QtGlobal>
@@ -1391,52 +2021,44 @@ index 499cb5bd19..f5347d08d8 100644
  #include <QtGui/QStyleHints>
  #include <QtWidgets/QApplication>
  #include <QtWidgets/QFileDialog>
-@@ -172,6 +174,35 @@ int main(int argc, char * argv[])
+@@ -172,6 +175,18 @@ int main(int argc, char * argv[])
  #else
    QApplication::setApplicationName("Organic Maps");
  #endif
-+  // Modern light look: Fusion keeps widgets identical on every Windows version, the palette and
-+  // the stylesheet give the Google-like surfaces, rounded cards and the blue accent.
-+  {
-+    QApplication::setStyle("Fusion");
-+    QPalette palette;
-+    palette.setColor(QPalette::Window, QColor(0xFF, 0xFF, 0xFF));
-+    palette.setColor(QPalette::WindowText, QColor(0x20, 0x21, 0x24));
-+    palette.setColor(QPalette::Base, QColor(0xFF, 0xFF, 0xFF));
-+    palette.setColor(QPalette::AlternateBase, QColor(0xF8, 0xF9, 0xFA));
-+    palette.setColor(QPalette::Text, QColor(0x20, 0x21, 0x24));
-+    palette.setColor(QPalette::Button, QColor(0xFF, 0xFF, 0xFF));
-+    palette.setColor(QPalette::ButtonText, QColor(0x20, 0x21, 0x24));
-+    palette.setColor(QPalette::Highlight, QColor(0x1A, 0x73, 0xE8));
-+    palette.setColor(QPalette::HighlightedText, QColor(0xFF, 0xFF, 0xFF));
-+    palette.setColor(QPalette::Link, QColor(0x1A, 0x73, 0xE8));
-+    palette.setColor(QPalette::PlaceholderText, QColor(0x5F, 0x63, 0x68));
-+    palette.setColor(QPalette::ToolTipBase, QColor(0x3C, 0x40, 0x43));
-+    palette.setColor(QPalette::ToolTipText, QColor(0xFF, 0xFF, 0xFF));
-+    QApplication::setPalette(palette);
++  // Modern look: Fusion keeps widgets identical on every Windows version; ui_theme sets the light or dark
++  // palette and stylesheet (Google-like surfaces, rounded cards, the blue accent).
++  QApplication::setStyle("Fusion");
 +#ifdef OMIM_OS_WINDOWS
++  {
 +    QFont font("Segoe UI");
 +    font.setPointSizeF(10);
 +    QApplication::setFont(font);
-+#endif
-+    QFile qss(":/modern/theme.qss");
-+    if (qss.open(QIODevice::ReadOnly))
-+      app.setStyleSheet(QString::fromUtf8(qss.readAll()));
 +  }
++#endif
++  qt::ApplyUiTheme(false);
 +
    auto const & preferred = languages::GetSystemPreferred();
    auto qtTranslator = qt::InstallTranslator(app, {preferred.data(), preferred.size()});
    auto const dataSizeLocale = qt::GetDataSizeLocale(*qtTranslator);
+@@ -278,6 +293,7 @@ int main(int argc, char * argv[])
+     {
+       if (style_utils::GetNightModeSetting() == style_utils::NightMode::System)
+         qt::common::ApplySystemNightMode(framework);
++      qt::ApplyUiTheme(qt::IsDarkMapStyle(framework));
+     };
+     syncNightMode();
+     qt::MainWindow w(framework, std::move(screenshotParams), QApplication::primaryScreen()->geometry(), dataSizeLocale
 diff --git a/qt/mainwindow.cpp b/qt/mainwindow.cpp
-index 4cdbf5d5de..c8682342cd 100644
+index 4cdbf5d5de..bade7b7a77 100644
 --- a/qt/mainwindow.cpp
 +++ b/qt/mainwindow.cpp
-@@ -14,11 +14,16 @@
+@@ -14,11 +14,17 @@
  #include "qt/routing_settings_dialog.hpp"
  #include "qt/screenshoter.hpp"
  #include "qt/search_panel.hpp"
 +#include "qt/ui_text.hpp"
 +#include "qt/onboarding_dialog.hpp"
++#include "qt/ui_theme.hpp"
  
  #include "map/framework.hpp"
  #include "map/place_page_info.hpp"
@@ -1448,11 +2070,14 @@ index 4cdbf5d5de..c8682342cd 100644
  #include "platform/settings.hpp"
  
  #include "base/assert.hpp"
-@@ -45,7 +50,18 @@
+@@ -45,7 +51,22 @@
  #include <QtCore/QAbstractEventDispatcher>
  #include <QtCore/QLocale>
  #include <QtGui/QCloseEvent>
 +#include <QtCore/QPropertyAnimation>
++#include <QtCore/QVariantAnimation>
++#include <QtGui/QPainter>
++#include <QtGui/QPainterPath>
 +#include <QtCore/QTimer>
 +#include <QtWidgets/QGraphicsOpacityEffect>
 +#include <QtGui/QShortcut>
@@ -1461,13 +2086,14 @@ index 4cdbf5d5de..c8682342cd 100644
 +#include <QtWidgets/QGridLayout>
 +#include <QtWidgets/QMenu>
 +#include <QtWidgets/QProgressBar>
++#include <QtWidgets/QScrollArea>
 +#include <QtWidgets/QStyle>
 +#include <QtWidgets/QToolButton>
 +#include <QtWidgets/QVBoxLayout>
  #include <QtWidgets/QHBoxLayout>
  #include <QtWidgets/QLabel>
  #include <QtWidgets/QMenuBar>
-@@ -68,12 +84,25 @@ namespace qt
+@@ -68,12 +89,78 @@ namespace qt
  {
  namespace
  {
@@ -1481,6 +2107,7 @@ index 4cdbf5d5de..c8682342cd 100644
 -  return p;
 +  auto * btn = new QToolButton(parent);
 +  btn->setObjectName("mapFab");
++  btn->setProperty("iconPath", iconPath);
 +  btn->setIcon(QIcon(iconPath));
 +  btn->setIconSize(QSize(22, 22));
 +  btn->setToolTip(toolTip);
@@ -1490,6 +2117,58 @@ index 4cdbf5d5de..c8682342cd 100644
 +  return btn;
 +}
 +
++// A dark pill with antialiased corners that fades by itself (no graphics effect over the GL map).
++class ToastPill : public QWidget
++{
++public:
++  explicit ToastPill(QWidget * parent = nullptr) : QWidget(parent)
++  {
++    setAttribute(Qt::WA_TransparentForMouseEvents);
++    setAttribute(Qt::WA_TranslucentBackground);
++    QFont f = font();
++    f.setPointSizeF(10.5);
++    setFont(f);
++  }
++
++  void SetText(QString const & text)
++  {
++    m_text = text;
++    updateGeometry();
++    adjustSize();
++    update();
++  }
++  void SetOpacity(qreal opacity)
++  {
++    m_opacity = opacity;
++    update();
++  }
++  qreal Opacity() const { return m_opacity; }
++
++  QSize sizeHint() const override
++  {
++    QFontMetrics const fm(font());
++    return {fm.horizontalAdvance(m_text) + 48, fm.height() + 22};
++  }
++
++protected:
++  void paintEvent(QPaintEvent *) override
++  {
++    QPainter p(this);
++    p.setRenderHint(QPainter::Antialiasing);
++    p.setOpacity(m_opacity);
++    QRectF const r = QRectF(rect()).adjusted(0.5, 0.5, -0.5, -0.5);
++    QPainterPath path;
++    path.addRoundedRect(r, r.height() / 2, r.height() / 2);
++    p.fillPath(path, QColor(0x32, 0x32, 0x32, 240));
++    p.setPen(Qt::white);
++    p.drawText(rect(), Qt::AlignCenter, m_text);
++  }
++
++private:
++  QString m_text;
++  qreal m_opacity = 0.0;
++};
++
 +void Repolish(QWidget * w)
 +{
 +  w->style()->unpolish(w);
@@ -1498,7 +2177,7 @@ index 4cdbf5d5de..c8682342cd 100644
  }
  
  }  // namespace
-@@ -121,10 +150,18 @@ MainWindow::MainWindow(Framework & framework, std::unique_ptr<ScreenshotParams>
+@@ -121,10 +208,18 @@ MainWindow::MainWindow(Framework & framework, std::unique_ptr<ScreenshotParams>
  
    connect(m_pDrawWidget, SIGNAL(BeforeEngineCreation()), this, SLOT(OnBeforeEngineCreation()));
  
@@ -1517,7 +2196,7 @@ index 4cdbf5d5de..c8682342cd 100644
  
    QString caption = QCoreApplication::applicationName();
  
-@@ -146,6 +183,9 @@ MainWindow::MainWindow(Framework & framework, std::unique_ptr<ScreenshotParams>
+@@ -146,6 +241,9 @@ MainWindow::MainWindow(Framework & framework, std::unique_ptr<ScreenshotParams>
        ->setMenuRole(QAction::AboutRole);
    helpMenu->addAction(Tr("app_exit"), QKeySequence(Qt::CTRL | Qt::Key_Q), this, SLOT(close()));
    menuBar()->addMenu(helpMenu);
@@ -1527,7 +2206,7 @@ index 4cdbf5d5de..c8682342cd 100644
  #else
    {
      // create items in the system menu
-@@ -178,6 +218,31 @@ MainWindow::MainWindow(Framework & framework, std::unique_ptr<ScreenshotParams>
+@@ -178,6 +276,31 @@ MainWindow::MainWindow(Framework & framework, std::unique_ptr<ScreenshotParams>
    std::string const showWelcome = "ShowWelcome";
    settings::TryGet(showWelcome, bShow);
  
@@ -1559,7 +2238,7 @@ index 4cdbf5d5de..c8682342cd 100644
    if (bShow)
    {
      bool bShowUpdateDialog = true;
-@@ -199,7 +264,22 @@ MainWindow::MainWindow(Framework & framework, std::unique_ptr<ScreenshotParams>
+@@ -199,7 +322,22 @@ MainWindow::MainWindow(Framework & framework, std::unique_ptr<ScreenshotParams>
      }
      settings::Set("ShowWelcome", false);
  
@@ -1583,7 +2262,7 @@ index 4cdbf5d5de..c8682342cd 100644
        ShowUpdateDialog();
    }
  #endif  // NO_DOWNLOADER
-@@ -246,11 +326,21 @@ void MainWindow::LocationStateModeChanged(location::EMyPositionMode mode)
+@@ -246,11 +384,21 @@ void MainWindow::LocationStateModeChanged(location::EMyPositionMode mode)
      m_locationService->Start();
      m_pMyPositionAction->setIcon(QIcon(":/navig64/location-search.png"));
      m_pMyPositionAction->setToolTip(Tr("looking_for_position"));
@@ -1605,7 +2284,18 @@ index 4cdbf5d5de..c8682342cd 100644
  }
  
  void MainWindow::CreateNavigationBar()
-@@ -438,9 +528,11 @@ void MainWindow::CreateNavigationBar()
+@@ -268,6 +416,10 @@ void MainWindow::CreateNavigationBar()
+ 
+     for (auto const & hotkey : hotkeys)
+     {
++      // The consumer UI has its own Esc handler (it also closes the place card); two shortcuts on one key
++      // would be ambiguous and neither would fire.
++      if (m_consumerUi && hotkey.m_key == Qt::Key_Escape)
++        continue;
+       QAction * pAct = new QAction(this);
+       pAct->setShortcut(QKeySequence(hotkey.m_key));
+       connect(pAct, SIGNAL(triggered()), m_pDrawWidget, hotkey.m_slot);
+@@ -438,9 +590,11 @@ void MainWindow::CreateNavigationBar()
    pToolBar->addAction(QIcon(":/navig64/download.png"), Tr("download_maps"), this, SLOT(ShowUpdateDialog()));
  #endif  // NO_DOWNLOADER
  
@@ -1618,7 +2308,7 @@ index 4cdbf5d5de..c8682342cd 100644
    addToolBar(Qt::RightToolBarArea, pToolBar);
  }
  
-@@ -451,28 +543,61 @@ Framework & MainWindow::GetFramework() const
+@@ -451,28 +605,68 @@ Framework & MainWindow::GetFramework() const
  
  void MainWindow::CreateCountryStatusControls()
  {
@@ -1659,6 +2349,11 @@ index 4cdbf5d5de..c8682342cd 100644
  
 -  m_retryButton = CreateBlackControl<QPushButton>(Tr("downloader_retry"));
 -  mainLayout->addWidget(m_retryButton, 0, Qt::AlignHCenter);
++  m_statusReason = new QLabel();
++  m_statusReason->setObjectName("statusReason");
++  cardLayout->addWidget(m_statusReason);
++  m_statusReason->setVisible(false);
++
 +  m_retryButton = new QPushButton(Tr("downloader_retry"));
 +  m_retryButton->setObjectName("primary");
 +  m_retryButton->setCursor(Qt::PointingHandCursor);
@@ -1678,6 +2373,8 @@ index 4cdbf5d5de..c8682342cd 100644
 -  auto const OnCountryChanged = [this](storage::CountryId const & countryId)
 +  auto const OnCountryChanged = [this](storage::CountryId const & viewCountryId)
    {
++    if (m_statusReason)
++      m_statusReason->setVisible(false);
 +    storage::CountryId countryId = viewCountryId;
 +    if (!storage::IsCountryIdValid(countryId) && !m_pinnedCountry.empty())
 +      countryId = m_pinnedCountry;
@@ -1690,7 +2387,7 @@ index 4cdbf5d5de..c8682342cd 100644
  
      m_lastCountry = countryId;
      if (!storage::IsCountryIdValid(countryId))
-@@ -483,7 +608,17 @@ void MainWindow::CreateCountryStatusControls()
+@@ -483,7 +677,17 @@ void MainWindow::CreateCountryStatusControls()
      storage.GetNodeAttrs(countryId, attrs);
      // Like on Android and iOS: only a missing map is shown, its terrain downloads silently.
      if (attrs.m_present)
@@ -1708,7 +2405,7 @@ index 4cdbf5d5de..c8682342cd 100644
      auto const status = attrs.m_status;
      auto const countryName = QString::fromStdString(storage.GetNodeLocalName(countryId));
  
-@@ -491,14 +626,19 @@ void MainWindow::CreateCountryStatusControls()
+@@ -491,14 +695,19 @@ void MainWindow::CreateCountryStatusControls()
      {
        m_downloadButton->setVisible(true);
  
@@ -1730,7 +2427,18 @@ index 4cdbf5d5de..c8682342cd 100644
      }
      else if (status == storage::NodeStatus::InQueue)
      {
-@@ -514,6 +654,7 @@ void MainWindow::CreateCountryStatusControls()
+@@ -509,11 +718,18 @@ void MainWindow::CreateCountryStatusControls()
+     else if (status != storage::NodeStatus::OnDisk && status != storage::NodeStatus::OnDiskOutOfDate)
+     {
+       m_retryButton->setVisible(true);
++      if (m_statusReason)
++      {
++        m_statusReason->setText(UiText("ההורדה נכשלה. כדאי לבדוק את החיבור לאינטרנט.",
++                                       "The download failed. Check the internet connection."));
++        m_statusReason->setVisible(true);
++      }
+ 
+       m_retryButton->setText(Tr("retry_region_download").arg(countryName));
      }
    };
  
@@ -1738,7 +2446,7 @@ index 4cdbf5d5de..c8682342cd 100644
    GetFramework().SetCurrentCountryChangedListener(OnCountryChanged);
  
    GetFramework().GetStorage().Subscribe(
-@@ -532,7 +673,408 @@ void MainWindow::CreateCountryStatusControls()
+@@ -532,7 +748,464 @@ void MainWindow::CreateCountryStatusControls()
      m_downloadingStatusLabel->setText(
          Tr("downloading_region_progress")
              .arg(QString::fromStdString(GetFramework().GetStorage().GetNodeLocalName(countryId)), percent));
@@ -1751,8 +2459,8 @@ index 4cdbf5d5de..c8682342cd 100644
 +{
 +  if (!m_statusCard)
 +    return;
-+  bool const anything =
-+      !m_downloadButton->isHidden() || !m_retryButton->isHidden() || !m_downloadingStatusLabel->isHidden();
++  bool const anything = !m_downloadButton->isHidden() || !m_retryButton->isHidden() ||
++                        !m_downloadingStatusLabel->isHidden() || (m_statusReason && !m_statusReason->isHidden());
 +  m_statusCard->setVisible(anything && !m_screenshotMode);
 +}
 +
@@ -1818,7 +2526,8 @@ index 4cdbf5d5de..c8682342cd 100644
 +  {
 +    if (m_placeCard->isVisible())
 +      HidePlacePage();
-   });
++    m_pDrawWidget->ChoosePositionModeDisable();
++  });
 +
 +  auto * routeTimer = new QTimer(this);
 +  connect(routeTimer, &QTimer::timeout, this, &MainWindow::UpdateRouteCard);
@@ -1827,13 +2536,18 @@ index 4cdbf5d5de..c8682342cd 100644
 +  // Main menu: top corner opposite to the search box.
 +  auto * menuFab = CreateMapFab(":/modern/menu.svg", UiText("תפריט", "Menu"), m_pDrawWidget);
 +  auto * mainMenu = new QMenu(menuFab);
-+  mainMenu->addAction(QIcon(":/modern/bookmark.svg"), Tr("bookmarks"), this, &MainWindow::OnBookmarksAction);
++  mainMenu->addAction(QIcon(":/modern/bookmark.svg"), UiText("המקומות שלי", "My places"), this,
++                      &MainWindow::OnBookmarksAction);
 +#ifndef NO_DOWNLOADER
-+  mainMenu->addAction(QIcon(":/modern/download.svg"), Tr("download_maps"), this, &MainWindow::ShowUpdateDialog);
++  mainMenu->addAction(QIcon(":/modern/download.svg"), UiText("הורדת מפות", "Download maps"), this,
++                      &MainWindow::ShowUpdateDialog);
 +#endif
 +  mainMenu->addSeparator();
 +  mainMenu->addAction(QIcon(":/modern/directions.svg"), Tr("routing_settings"), this, &MainWindow::OnRoutingSettings);
-+  mainMenu->addAction(QIcon(":/modern/route_off.svg"), Tr("clear_route"), this, &MainWindow::OnClearRoute);
++  QAction * clearRouteItem =
++      mainMenu->addAction(QIcon(":/modern/route_off.svg"), Tr("clear_route"), this, &MainWindow::OnClearRoute);
++  connect(mainMenu, &QMenu::aboutToShow, this, [this, clearRouteItem]()
++  { clearRouteItem->setVisible(GetFramework().GetRoutingManager().GetRoutePointsCount() > 0); });
 +  mainMenu->addSeparator();
 +  mainMenu->addAction(QIcon(":/modern/settings.svg"), Tr("settings"), this, &MainWindow::OnPreferences);
 +  mainMenu->addAction(QIcon(":/modern/info.svg"), Tr("about_menu_title"), this, &MainWindow::OnAbout);
@@ -1878,30 +2592,50 @@ index 4cdbf5d5de..c8682342cd 100644
 +  grid->addWidget(m_mapControls, 2, 2, Qt::AlignBottom | Qt::AlignRight);
 +
 +  // Toast: a dark pill over the bottom middle of the map.
-+  m_toast = new QLabel();
-+  m_toast->setObjectName("toast");
-+  m_toast->setAlignment(Qt::AlignCenter);
++  auto * toast = new ToastPill();
++  m_toast = toast;
 +  m_toast->setVisible(false);
-+  m_toast->setAttribute(Qt::WA_TransparentForMouseEvents);
-+  auto * toastOpacity = new QGraphicsOpacityEffect(m_toast);
-+  toastOpacity->setOpacity(0.0);
-+  m_toast->setGraphicsEffect(toastOpacity);
 +  grid->addWidget(m_toast, 1, 0, 1, 3, Qt::AlignBottom | Qt::AlignHCenter);
++  m_toastFade = new QVariantAnimation(this);
++  m_toastFade->setEasingCurve(QEasingCurve::OutCubic);
++  connect(m_toastFade, &QVariantAnimation::valueChanged, this,
++          [toast](QVariant const & v) { toast->SetOpacity(v.toReal()); });
++  connect(m_toastFade, &QVariantAnimation::finished, this, [toast]()
++  {
++    if (toast->Opacity() <= 0.01)
++      toast->hide();
++  });
 +  m_toastTimer = new QTimer(this);
 +  m_toastTimer->setSingleShot(true);
-+  connect(m_toastTimer, &QTimer::timeout, this, [this, toastOpacity]()
++  connect(m_toastTimer, &QTimer::timeout, this, [this, toast]()
 +  {
-+    auto * fade = new QPropertyAnimation(toastOpacity, "opacity", this);
-+    fade->setDuration(260);
-+    fade->setStartValue(toastOpacity->opacity());
-+    fade->setEndValue(0.0);
-+    connect(fade, &QPropertyAnimation::finished, m_toast, &QWidget::hide);
-+    fade->start(QAbstractAnimation::DeleteWhenStopped);
++    m_toastFade->stop();
++    m_toastFade->setDuration(260);
++    m_toastFade->setStartValue(toast->Opacity());
++    m_toastFade->setEndValue(0.0);
++    m_toastFade->start();
 +  });
++
++  // Light icons on the dark theme.
++  for (auto * fab : m_pDrawWidget->findChildren<QToolButton *>("mapFab"))
++    m_tintedFabs.emplace_back(fab, fab->property("iconPath").toString());
++  connect(&UiThemeEvents(), &UiThemeSignals::themeChanged, this, &MainWindow::RetintIcons);
++  RetintIcons();
 +
 +  // Keep the side column sized to the window, so nothing overlaps on a small laptop screen.
 +  m_pDrawWidget->installEventFilter(this);
 +  LayoutOverlay();
++}
++
++void MainWindow::RetintIcons()
++{
++  QColor const color = IsDarkUi() ? QColor(0xE8, 0xEA, 0xED) : QColor(0x3C, 0x40, 0x43);
++  for (auto const & [fab, path] : m_tintedFabs)
++  {
++    if (path.isEmpty() || path.contains("my_location"))
++      continue;
++    fab->setIcon(QIcon(dialogs::TintedIcon(path, color, 22, fab->devicePixelRatioF())));
++  }
 +}
 +
 +void MainWindow::LayoutOverlay()
@@ -1913,6 +2647,20 @@ index 4cdbf5d5de..c8682342cd 100644
 +  int const columnWidth = std::clamp(w - 160, 260, 420);
 +  m_leftColumn->setFixedWidth(columnWidth);
 +  m_leftColumn->setMaximumHeight(std::max(200, h - 60));
++
++  // The place card asks for the height of its whole content (its scroll area alone would ask for little),
++  // capped by the room left under the search and route cards.
++  if (m_placeCard && m_placeCardContent && m_placeCard->isVisible())
++  {
++    int used = m_searchCard->sizeHint().height() + 10;
++    if (m_routeCard->isVisible())
++      used += m_routeCard->sizeHint().height() + 10;
++    int const room = std::max(160, h - 60 - used);
++    int wanted = 80;
++    if (auto * area = m_placeCardContent->findChild<QScrollArea *>(); area && area->widget())
++      wanted += area->widget()->sizeHint().height();
++    m_placeCard->setFixedHeight(std::min(room, wanted));
++  }
 +}
 +
 +bool MainWindow::eventFilter(QObject * obj, QEvent * event)
@@ -1929,15 +2677,14 @@ index 4cdbf5d5de..c8682342cd 100644
 +    statusBar()->showMessage(text, 3000);
 +    return;
 +  }
-+  m_toast->setText(text);
-+  m_toast->adjustSize();
-+  m_toast->show();
-+  auto * effect = static_cast<QGraphicsOpacityEffect *>(m_toast->graphicsEffect());
-+  auto * fade = new QPropertyAnimation(effect, "opacity", this);
-+  fade->setDuration(200);
-+  fade->setStartValue(effect->opacity());
-+  fade->setEndValue(1.0);
-+  fade->start(QAbstractAnimation::DeleteWhenStopped);
++  auto * toast = static_cast<ToastPill *>(m_toast);
++  toast->SetText(text);
++  toast->show();
++  m_toastFade->stop();
++  m_toastFade->setDuration(200);
++  m_toastFade->setStartValue(toast->Opacity());
++  m_toastFade->setEndValue(1.0);
++  m_toastFade->start();
 +  m_toastTimer->start(2800);
 +}
 +
@@ -2012,9 +2759,10 @@ index 4cdbf5d5de..c8682342cd 100644
 +    auto & storage = GetFramework().GetStorage();
 +    for (auto const & id : m_routeAbsentCountries)
 +      storage.DownloadNode(id);
++    m_routeDownloadRequested = true;
 +    ShowToast(UiText("ההורדה התחילה. המסלול ייבנה כשהיא תסתיים.", "Download started. The route builds when it ends."));
 +    m_routeAction->setVisible(false);
-+  });
+   });
 +  layout->addWidget(m_routeAction, 0, Qt::AlignLeft);
 +
 +  m_routeCard->setVisible(false);
@@ -2023,6 +2771,8 @@ index 4cdbf5d5de..c8682342cd 100644
 +void MainWindow::OnRouteBuilt(routing::RouterResultCode code, storage::CountriesSet const & absentCountries)
 +{
 +  using routing::RouterResultCode;
++  if (absentCountries != m_routeAbsentCountries)
++    m_routeDownloadRequested = false;
 +  m_routeAbsentCountries = absentCountries;
 +  switch (code)
 +  {
@@ -2119,22 +2869,36 @@ index 4cdbf5d5de..c8682342cd 100644
 +    m_routeDetails->setText(details);
 +  m_routeDetails->setVisible(!details.isEmpty());
 +
-+  bool const offerDownload = !m_routeError.isEmpty() && !m_routeAbsentCountries.empty();
++  bool const offerDownload = !m_routeError.isEmpty() && !m_routeAbsentCountries.empty() && !m_routeDownloadRequested;
 +  if (offerDownload)
 +  {
 +    auto const & storage = GetFramework().GetStorage();
 +    QString names;
++    qint64 bytes = 0;
 +    for (auto const & id : m_routeAbsentCountries)
 +    {
 +      if (!names.isEmpty())
 +        names += ", ";
 +      names += QString::fromStdString(storage.GetNodeLocalName(id));
++      storage::NodeAttrs attrs;
++      storage.GetNodeAttrs(id, attrs);
++      bytes += static_cast<qint64>(attrs.m_downloadSize);
 +    }
-+    m_routeAction->setText(Tr("download") + " " + names);
++    QString const size = QChar(0x2066) + m_dataSizeLocale.formattedDataSize(bytes, 0, QLocale::DataSizeTraditionalFormat) +
++                         QChar(0x2069);
++    m_routeAction->setText(Tr("download_region_with_size").arg(names, size));
 +  }
 +  m_routeAction->setVisible(offerDownload);
-+  m_routeCard->setProperty("error", !m_routeError.isEmpty());
-+  Repolish(m_routeCard);
++
++  QString const state = !m_routeError.isEmpty() ? "error" : info.IsValid() ? "ok" : "neutral";
++  if (state != m_routeCardState)
++  {
++    m_routeCardState = state;
++    m_routeCard->setProperty("state", state);
++    // Children keep their old style until they are repolished too.
++    Repolish(m_routeCard);
++    Repolish(m_routeTime);
++  }
 +}
 +
 +void MainWindow::UpdateRouteChip()
@@ -2147,7 +2911,7 @@ index 4cdbf5d5de..c8682342cd 100644
  }
  
  void MainWindow::OnAbout()
-@@ -563,6 +1105,8 @@ void MainWindow::OnMyPosition()
+@@ -563,6 +1236,8 @@ void MainWindow::OnMyPosition()
  
  void MainWindow::OnCreateFeatureClicked()
  {
@@ -2156,7 +2920,7 @@ index 4cdbf5d5de..c8682342cd 100644
    if (m_pCreateFeatureAction->isChecked())
    {
      m_pDrawWidget->ChoosePositionModeEnable();
-@@ -609,6 +1153,13 @@ void MainWindow::OnClearSelection()
+@@ -609,6 +1284,13 @@ void MainWindow::OnClearSelection()
  
  void MainWindow::OnSearchButtonClicked()
  {
@@ -2170,7 +2934,7 @@ index 4cdbf5d5de..c8682342cd 100644
    if (m_pSearchAction->isChecked())
      m_Docks[kSearchDock]->show();
    else
-@@ -809,6 +1360,9 @@ void MainWindow::ShowUpdateDialog()
+@@ -809,6 +1491,9 @@ void MainWindow::ShowUpdateDialog()
  
  void MainWindow::CreateSearchBarAndPanel()
  {
@@ -2180,7 +2944,7 @@ index 4cdbf5d5de..c8682342cd 100644
    CreatePanelImpl(kSearchDock, Qt::RightDockWidgetArea, Tr("search"), QKeySequence(), nullptr);
  
    m_Docks[kSearchDock]->setWidget(new SearchPanel(m_pDrawWidget, m_Docks[kSearchDock]));
-@@ -817,6 +1371,12 @@ void MainWindow::CreateSearchBarAndPanel()
+@@ -817,6 +1502,12 @@ void MainWindow::CreateSearchBarAndPanel()
  void MainWindow::CreatePlacePagePanel()
  {
    CreatePanelImpl(kPlacePageDock, Qt::LeftDockWidgetArea, Tr("placepage_title"), QKeySequence(), nullptr);
@@ -2193,7 +2957,7 @@ index 4cdbf5d5de..c8682342cd 100644
  
    // Deactivate map selection whenever the panel is hidden (X button on dock, action button, etc.).
    connect(m_Docks[kPlacePageDock], &QDockWidget::visibilityChanged, this, [this](bool visible)
-@@ -833,6 +1393,32 @@ void MainWindow::ShowPlacePage(place_page::Info const & info)
+@@ -833,6 +1524,33 @@ void MainWindow::ShowPlacePage(place_page::Info const & info)
    bool developerMode = false;
    settings::TryGet(settings::kDeveloperMode, developerMode);
  
@@ -2204,6 +2968,7 @@ index 4cdbf5d5de..c8682342cd 100644
 +      m_placeCardContent->deleteLater();
 +    m_placeCardContent = new PlacePageDialogUser(m_placeCard, m_pDrawWidget, info);
 +    m_placeCardLayout->addWidget(m_placeCardContent, 1);
++    QTimer::singleShot(0, this, &MainWindow::LayoutOverlay);
 +    m_searchPanel->FoldResults();
 +    bool const wasVisible = m_placeCard->isVisible();
 +    m_placeCard->show();
@@ -2226,7 +2991,7 @@ index 4cdbf5d5de..c8682342cd 100644
    QWidget * widget = developerMode ? static_cast<QWidget *>(new PlacePageDialogDeveloper(dock, m_pDrawWidget, info))
                                     : static_cast<QWidget *>(new PlacePageDialogUser(dock, m_pDrawWidget, info));
  
-@@ -851,6 +1437,16 @@ void MainWindow::ShowPlacePage(place_page::Info const & info)
+@@ -851,6 +1569,16 @@ void MainWindow::ShowPlacePage(place_page::Info const & info)
  
  void MainWindow::HidePlacePage()
  {
@@ -2244,7 +3009,7 @@ index 4cdbf5d5de..c8682342cd 100644
  }
  
 diff --git a/qt/mainwindow.hpp b/qt/mainwindow.hpp
-index d879a0645d..2ff9b0fbab 100644
+index d879a0645d..c9ac02e16f 100644
 --- a/qt/mainwindow.hpp
 +++ b/qt/mainwindow.hpp
 @@ -5,6 +5,8 @@
@@ -2256,18 +3021,21 @@ index d879a0645d..2ff9b0fbab 100644
  #include "platform/location.hpp"
  #include "platform/location_service/location_service.hpp"
  
-@@ -13,13 +15,20 @@
+@@ -13,13 +15,23 @@
  #include <QtWidgets/QMainWindow>
  
  #include <array>
 +#include <functional>
  #include <memory>
  #include <string>
++#include <utility>
++#include <vector>
  
  class Framework;
  class QDockWidget;
 +class QFrame;
 +class QTimer;
++class QVariantAnimation;
  class QLabel;
 +class QProgressBar;
  class QPushButton;
@@ -2277,7 +3045,7 @@ index d879a0645d..2ff9b0fbab 100644
  
  namespace place_page
  {
-@@ -35,6 +44,7 @@ namespace qt
+@@ -35,6 +47,7 @@ namespace qt
  {
  class DrawWidget;
  class PopupMenuHolder;
@@ -2285,7 +3053,7 @@ index d879a0645d..2ff9b0fbab 100644
  struct ScreenshotParams;
  
  class MainWindow
-@@ -52,13 +62,43 @@ public:
+@@ -52,13 +65,49 @@ public:
  
  private:
    DrawWidget * m_pDrawWidget = nullptr;
@@ -2315,12 +3083,18 @@ index d879a0645d..2ff9b0fbab 100644
 +  std::array<QPushButton *, 3> m_routeModes{};
 +  QString m_routeError;
 +  storage::CountriesSet m_routeAbsentCountries;
++  bool m_routeDownloadRequested = false;
++  QString m_routeCardState;
++  QLabel * m_statusReason = nullptr;
++  std::vector<std::pair<QToolButton *, QString>> m_tintedFabs;
++  void RetintIcons();
 +  // Place card: the place page as a floating card under the search box.
 +  QFrame * m_placeCard = nullptr;
 +  QVBoxLayout * m_placeCardLayout = nullptr;
 +  QWidget * m_placeCardContent = nullptr;
 +  // Short confirmations at the bottom of the map.
-+  QLabel * m_toast = nullptr;
++  QWidget * m_toast = nullptr;
++  QVariantAnimation * m_toastFade = nullptr;
 +  QTimer * m_toastTimer = nullptr;
  
    storage::CountryId m_lastCountry;
@@ -2330,7 +3104,7 @@ index d879a0645d..2ff9b0fbab 100644
  
    std::unique_ptr<location::LocationService> const m_locationService;
    bool const m_screenshotMode;
-@@ -109,6 +149,11 @@ public:
+@@ -109,6 +158,11 @@ public:
    void ShowPlacePage(place_page::Info const & info);
    void HidePlacePage();
  
@@ -2342,7 +3116,7 @@ index d879a0645d..2ff9b0fbab 100644
  protected:
    Framework & GetFramework() const;
  
-@@ -122,6 +167,13 @@ protected:
+@@ -122,6 +176,13 @@ protected:
    void CreateSearchBarAndPanel();
    void CreatePlacePagePanel();
    void CreateCountryStatusControls();
@@ -2358,11 +3132,12 @@ index d879a0645d..2ff9b0fbab 100644
  
 diff --git a/qt/onboarding_dialog.cpp b/qt/onboarding_dialog.cpp
 new file mode 100644
-index 0000000000..3274cba29d
+index 0000000000..4e6c8e251d
 --- /dev/null
 +++ b/qt/onboarding_dialog.cpp
 @@ -0,0 +1,508 @@
 +#include "qt/onboarding_dialog.hpp"
++#include "qt/ui_theme.hpp"
 +#include "qt/qt_common/translations.hpp"
 +
 +#include "map/framework.hpp"
@@ -2459,9 +3234,8 @@ index 0000000000..3274cba29d
 +
 +void ApplyDialogStyle(QWidget * dialog)
 +{
-+  QFile qss(":/modern/dialogs.qss");
-+  if (qss.open(QIODevice::ReadOnly))
-+    dialog->setStyleSheet(QString::fromUtf8(qss.readAll()));
++  // dialogs.qss, plus the dark additions in the dark theme.
++  qt::ApplyDialogTheme(dialog);
 +}
 +
 +QColor ColorForName(QString const & name)
@@ -2948,7 +3722,7 @@ index 0000000000..c18dae844f
 +                    storage::CountryId * suggestedCountry = nullptr);
 +}  // namespace qt
 diff --git a/qt/place_page_dialog_common.cpp b/qt/place_page_dialog_common.cpp
-index 81be16c909..b8e332fbde 100644
+index 81be16c909..258876cd07 100644
 --- a/qt/place_page_dialog_common.cpp
 +++ b/qt/place_page_dialog_common.cpp
 @@ -1,4 +1,8 @@
@@ -2960,7 +3734,7 @@ index 81be16c909..b8e332fbde 100644
  #include "qt/qt_common/translations.hpp"
  
  #include "qt/draw_widget.hpp"
-@@ -74,7 +78,10 @@ namespace place_page_dialog
+@@ -74,21 +78,30 @@ namespace place_page_dialog
  QToolBar * createActionToolBar(QWidget * parent, qt::DrawWidget * drawWidget, place_page::Info const & info)
  {
    QToolBar * toolBar = new QToolBar(parent);
@@ -2972,7 +3746,9 @@ index 81be16c909..b8e332fbde 100644
  
    m2::PointD const mercator = info.GetMercator();
  
-@@ -83,12 +90,18 @@ QToolBar * createActionToolBar(QWidget * parent, qt::DrawWidget * drawWidget, pl
+-  QAction * fromAction = toolBar->addAction(QIcon(":/navig64/point-start.png"), qt::Tr("p2p_from_here"));
++  QAction * fromAction = toolBar->addAction(QIcon(":/modern/route_start.svg"), qt::Tr("p2p_from_here"));
+   fromAction->setToolTip(qt::Tr("p2p_from_here"));
    QObject::connect(fromAction, &QAction::triggered, parent,
                     [drawWidget, mercator] { drawWidget->RoutePointFromPlace(RouteMarkType::Start, mercator); });
  
@@ -2992,7 +3768,7 @@ index 81be16c909..b8e332fbde 100644
    toAction->setToolTip(qt::Tr("p2p_to_here"));
    QObject::connect(toAction, &QAction::triggered, parent,
                     [drawWidget, mercator] { drawWidget->RoutePointFromPlace(RouteMarkType::Finish, mercator); });
-@@ -101,7 +114,29 @@ QToolBar * createActionToolBar(QWidget * parent, qt::DrawWidget * drawWidget, pl
+@@ -101,7 +114,34 @@ QToolBar * createActionToolBar(QWidget * parent, qt::DrawWidget * drawWidget, pl
                       [drawWidget, trackId] { drawWidget->RouteAlongTrack(trackId); });
    }
  
@@ -3000,10 +3776,12 @@ index 81be16c909..b8e332fbde 100644
 +  // Save: one click keeps the place in "My places", named after it.
 +  if (!info.IsBookmark() && !info.IsTrack() && !developerMode)
 +  {
-+    QAction * saveAction = toolBar->addAction(QIcon(":/modern/star.svg"), qt::Tr("bookmark"));
++    QAction * saveAction = toolBar->addAction(QIcon(":/modern/star.svg"), qt::UiText("שמירה", "Save"));
 +    std::string const title = info.GetTitle().empty() ? info.GetSecondarySubtitle() : info.GetTitle();
 +    QObject::connect(saveAction, &QAction::triggered, parent, [drawWidget, mercator, title, saveAction]
 +    {
++      if (saveAction->property("saved").toBool())
++        return;
 +      auto & f = drawWidget->GetFramework();
 +      auto & bm = f.GetBookmarkManager();
 +      kml::BookmarkData data;
@@ -3012,7 +3790,10 @@ index 81be16c909..b8e332fbde 100644
 +      if (!title.empty())
 +        kml::SetDefaultStr(data.m_name, title);
 +      bm.GetEditSession().CreateBookmark(std::move(data), bm.LastEditedBMCategory());
-+      saveAction->setEnabled(false);
++      // A filled star and "Saved", like a web map's save button.
++      saveAction->setIcon(QIcon(":/modern/star_filled.svg"));
++      saveAction->setText(qt::UiText("נשמר", "Saved"));
++      saveAction->setProperty("saved", true);
 +      if (auto * mw = qobject_cast<qt::MainWindow *>(drawWidget->parent()))
 +        mw->ShowToast(qt::UiText("נשמר במקומות שלי", "Saved to My places"));
 +    });
@@ -3023,11 +3804,50 @@ index 81be16c909..b8e332fbde 100644
    {
      FeatureID const featureId = info.GetID();
      QAction * editAction = toolBar->addAction(qt::Tr("edit_place"));
+@@ -116,6 +156,8 @@ QToolBar * createActionToolBar(QWidget * parent, qt::DrawWidget * drawWidget, pl
+   {
+     QToolButton * shareButton = new QToolButton(toolBar);
+     shareButton->setText(qt::Tr("share"));
++    shareButton->setIcon(QIcon(":/modern/share.svg"));
++    shareButton->setToolButtonStyle(Qt::ToolButtonTextUnderIcon);
+     shareButton->setToolTip(qt::Tr("share"));
+     shareButton->setPopupMode(QToolButton::InstantPopup);
+ 
+@@ -130,15 +172,19 @@ QToolBar * createActionToolBar(QWidget * parent, qt::DrawWidget * drawWidget, pl
+     };
+ 
+     QMenu * shareMenu = new QMenu(shareButton);
+-    QObject::connect(shareMenu->addAction(qt::Tr("copy_link")), &QAction::triggered, parent, [getShareData]
++    QObject::connect(shareMenu->addAction(qt::Tr("copy_link")), &QAction::triggered, parent, [getShareData, drawWidget]
+     {
+       if (auto const d = getShareData())
+         QGuiApplication::clipboard()->setText(QString::fromStdString(d->m_url));
++      if (auto * mw = qobject_cast<qt::MainWindow *>(drawWidget->parent()))
++        mw->ShowToast(qt::UiText("הקישור הועתק", "Link copied"));
+     });
+-    QObject::connect(shareMenu->addAction(qt::Tr("copy_text")), &QAction::triggered, parent, [getShareData]
++    QObject::connect(shareMenu->addAction(qt::Tr("copy_text")), &QAction::triggered, parent, [getShareData, drawWidget]
+     {
+       if (auto const d = getShareData())
+         QGuiApplication::clipboard()->setText(QString::fromStdString(d->m_text));
++      if (auto * mw = qobject_cast<qt::MainWindow *>(drawWidget->parent()))
++        mw->ShowToast(qt::UiText("הטקסט הועתק", "Text copied"));
+     });
+     QObject::connect(shareMenu->addAction(qt::Tr("email")), &QAction::triggered, parent, [getShareData]
+     {
 diff --git a/qt/place_page_dialog_user.cpp b/qt/place_page_dialog_user.cpp
-index 9ca9f4667e..00c8bef9c2 100644
+index 9ca9f4667e..f61a2283a3 100644
 --- a/qt/place_page_dialog_user.cpp
 +++ b/qt/place_page_dialog_user.cpp
-@@ -41,7 +41,8 @@ public:
+@@ -19,6 +19,7 @@
+ #include <QtWidgets/QFrame>
+ #include <QtWidgets/QGridLayout>
+ #include <QtWidgets/QLabel>
++#include <QtWidgets/QToolBar>
+ #include <QtWidgets/QPushButton>
+ #include <QtWidgets/QVBoxLayout>
+ 
+@@ -41,7 +42,8 @@ public:
    QHLine(QWidget * parent = nullptr) : QFrame(parent)
    {
      setFrameShape(QFrame::HLine);
@@ -3037,7 +3857,7 @@ index 9ca9f4667e..00c8bef9c2 100644
    }
  };
  
-@@ -57,7 +58,8 @@ PlacePageDialogUser::PlacePageDialogUser(QWidget * parent, qt::DrawWidget * draw
+@@ -57,7 +59,8 @@ PlacePageDialogUser::PlacePageDialogUser(QWidget * parent, qt::DrawWidget * draw
  
      if (!title.empty())
      {
@@ -3047,7 +3867,7 @@ index 9ca9f4667e..00c8bef9c2 100644
        titleLabel->setWordWrap(true);
        header->addWidget(titleLabel);
      }
-@@ -65,6 +67,7 @@ PlacePageDialogUser::PlacePageDialogUser(QWidget * parent, qt::DrawWidget * draw
+@@ -65,6 +68,7 @@ PlacePageDialogUser::PlacePageDialogUser(QWidget * parent, qt::DrawWidget * draw
      if (auto const subTitle = info.GetPreviewSubtitle(); !subTitle.empty())
      {
        QLabel * subtitleLabel = new QLabel(QString::fromStdString(subTitle));
@@ -3055,7 +3875,7 @@ index 9ca9f4667e..00c8bef9c2 100644
        subtitleLabel->setWordWrap(true);
        header->addWidget(subtitleLabel);
      }
-@@ -72,6 +75,7 @@ PlacePageDialogUser::PlacePageDialogUser(QWidget * parent, qt::DrawWidget * draw
+@@ -72,11 +76,19 @@ PlacePageDialogUser::PlacePageDialogUser(QWidget * parent, qt::DrawWidget * draw
      if (auto const & address = info.GetSecondarySubtitle(); !address.empty())
      {
        QLabel * addressLabel = new QLabel(QString::fromStdString(address));
@@ -3063,6 +3883,45 @@ index 9ca9f4667e..00c8bef9c2 100644
        addressLabel->setWordWrap(true);
        header->addWidget(addressLabel);
      }
+ 
+     contentLayout->addLayout(header);
++
++    // Actions under the title, like a web map's place card.
++    if (auto * actions = findChild<QToolBar *>("placeActions"))
++    {
++      layout()->removeWidget(actions);
++      contentLayout->addWidget(actions);
++    }
+   }
+ 
+   contentLayout->addWidget(new QHLine());
+@@ -88,7 +100,6 @@ PlacePageDialogUser::PlacePageDialogUser(QWidget * parent, qt::DrawWidget * draw
+ 
+     if (info.IsBookmark())
+     {
+-      addEntry(data, row, qt::Tr("bookmark"), qt::Tr("yes"));
+ 
+       // Bookmark color: a swatch button that opens QColorDialog and applies an arbitrary color.
+       auto const bookmarkId = info.GetBookmarkId();
+@@ -96,11 +107,17 @@ PlacePageDialogUser::PlacePageDialogUser(QWidget * parent, qt::DrawWidget * draw
+       data->addWidget(new QLabel(qt::Tr("bookmark_color")), row, 0);
+       QPushButton * colorButton = new QPushButton();
+       colorButton->setAutoDefault(false);
++      colorButton->setFixedSize(28, 28);
++      colorButton->setCursor(Qt::PointingHandCursor);
+ 
+       auto const setSwatch = [colorButton](dp::Color const & c)
+       {
+         colorButton->setStyleSheet(
+-            QString("background-color: rgb(%1, %2, %3);").arg(c.GetRed()).arg(c.GetGreen()).arg(c.GetBlue()));
++            QString("background-color: rgb(%1, %2, %3); border-radius: 14px; border: 2px solid #FFFFFF;"
++                    "min-width: 0; padding: 0;")
++                .arg(c.GetRed())
++                .arg(c.GetGreen())
++                .arg(c.GetBlue()));
+       };
+       if (auto const * mark = drawWidget->GetFramework().GetBookmarkManager().GetBookmark(bookmarkId))
+         setSwatch(mark->GetColorForRendering());
 diff --git a/qt/popup_menu_holder.cpp b/qt/popup_menu_holder.cpp
 index a19ffc32d9..eba0fae2c2 100644
 --- a/qt/popup_menu_holder.cpp
@@ -3106,6 +3965,1100 @@ index bde088f226..f7a3879203 100644
    void setMainIcon(QIcon const & icon);
  
    void setCurrent(size_t idx);
+diff --git a/qt/preferences_dialog.cpp b/qt/preferences_dialog.cpp
+index b87dc03f28..6f4d5bc7a4 100644
+--- a/qt/preferences_dialog.cpp
++++ b/qt/preferences_dialog.cpp
+@@ -1,5 +1,9 @@
+ #include "qt/preferences_dialog.hpp"
+ 
++#include "qt/onboarding_dialog.hpp"
++#include "qt/ui_text.hpp"
++#include "qt/ui_theme.hpp"
++
+ #include "coding/string_utf8_multilang.hpp"
+ #include "indexer/map_style.hpp"
+ #include "map/framework.hpp"
+@@ -13,20 +17,38 @@
+ #include "qt/qt_common/translations.hpp"
+ 
+ #include <QLocale>
++#include <QtCore/QEasingCurve>
++#include <QtCore/QPropertyAnimation>
++#include <QtCore/QSequentialAnimationGroup>
++#include <QtCore/QParallelAnimationGroup>
++#include <QtCore/QPauseAnimation>
++#include <QtCore/QTimer>
++#include <QtGui/QGuiApplication>
+ #include <QtGui/QIcon>
+-#include <QtWidgets/QButtonGroup>
+-#include <QtWidgets/QCheckBox>
++#include <QtGui/QMouseEvent>
++#include <QtGui/QScreen>
++#include <QtGui/QShowEvent>
++#include <QtWidgets/QAbstractItemView>
+ #include <QtWidgets/QComboBox>
+-#include <QtWidgets/QFormLayout>
+-#include <QtWidgets/QGroupBox>
++#include <QtWidgets/QFrame>
++#include <QtWidgets/QGraphicsOpacityEffect>
+ #include <QtWidgets/QHBoxLayout>
+ #include <QtWidgets/QLabel>
+ #include <QtWidgets/QLineEdit>
+ #include <QtWidgets/QPushButton>
+-#include <QtWidgets/QRadioButton>
++#include <QtWidgets/QScrollArea>
++#include <QtWidgets/QScrollBar>
++#include <QtWidgets/QSlider>
+ #include <QtWidgets/QSpinBox>
++#include <QtWidgets/QStyle>
++#include <QtWidgets/QToolButton>
+ #include <QtWidgets/QVBoxLayout>
+ 
++#include <algorithm>
++#include <functional>
++#include <initializer_list>
++#include <utility>
++
+ using namespace measurement_utils;
+ 
+ #ifdef BUILD_DESIGNER
+@@ -35,84 +57,358 @@ std::string const kEnabledAutoRegenGeomIndex = "EnabledAutoRegenGeomIndex";
+ 
+ namespace qt
+ {
+-PreferencesDialog::PreferencesDialog(QWidget * parent, Framework & framework)
+-  : QDialog(parent, Qt::WindowTitleHint | Qt::WindowSystemMenuHint)
++namespace
+ {
+-  QIcon icon(":/ui/logo.png");
+-  setWindowIcon(icon);
+-  setWindowTitle(Tr("settings"));
++using ui::IconBadge;
++using ui::SegmentedControl;
++using ui::ToggleSwitch;
++
++// Badge hues, one per kind of setting, Google-settings style.
++QColor const kPrefBlue(0x1A73E8);
++QColor const kPrefPurple(0x9334E6);
++QColor const kPrefTeal(0x12A4AF);
++QColor const kPrefGreen(0x1E8E3E);
++QColor const kPrefOrange(0xE37400);
++QColor const kPrefPink(0xD01884);
++QColor const kPrefIndigo(0x3F51B5);
++QColor const kPrefGray(0x5F6368);
++
++/// A settings row; the whole row reacts to a click when |onClick| is set (it toggles its switch).
++class PrefRow : public QFrame
++{
++public:
++  explicit PrefRow(QWidget * parent) : QFrame(parent) { setObjectName("prefRow"); }
+ 
+-  QButtonGroup * unitsGroup = new QButtonGroup(this);
+-  QGroupBox * unitsRadioBox = new QGroupBox(Tr("measurement_units"));
++  void SetOnClick(std::function<void()> onClick)
+   {
+-    QHBoxLayout * layout = new QHBoxLayout();
+-
+-    QRadioButton * radioButton = new QRadioButton(Tr("kilometres"));
+-    layout->addWidget(radioButton);
+-    unitsGroup->addButton(radioButton, static_cast<int>(Units::Metric));
++    m_onClick = std::move(onClick);
++    setProperty("clickable", static_cast<bool>(m_onClick));
++    setCursor(m_onClick ? Qt::PointingHandCursor : Qt::ArrowCursor);
++  }
+ 
+-    radioButton = new QRadioButton(Tr("miles"));
+-    layout->addWidget(radioButton);
+-    unitsGroup->addButton(radioButton, static_cast<int>(Units::Imperial));
++protected:
++  void mouseReleaseEvent(QMouseEvent * event) override
++  {
++    QPoint const pos = event->position().toPoint();
++    if (m_onClick && isEnabled() && event->button() == Qt::LeftButton && rect().contains(pos) && !IsInNoToggleArea(pos))
++      m_onClick();
++    QFrame::mouseReleaseEvent(event);
++  }
+ 
+-    unitsRadioBox->setLayout(layout);
++private:
++  /// True over a child marked with the "prefNoToggle" property, such as a slider inside the row.
++  bool IsInNoToggleArea(QPoint const & pos) const
++  {
++    for (QWidget const * w = childAt(pos); w && w != this; w = w->parentWidget())
++      if (w->property("prefNoToggle").toBool())
++        return true;
++    return false;
++  }
+ 
+-    Units u;
+-    if (!settings::Get(settings::kMeasurementUnits, u))
+-    {
+-      // Set default measurement from system locale
+-      if (QLocale::system().measurementSystem() == QLocale::MetricSystem)
+-        u = Units::Metric;
+-      else
+-        u = Units::Imperial;
+-    }
+-    unitsGroup->button(static_cast<int>(u))->setChecked(true);
++  std::function<void()> m_onClick;
++};
+ 
+-    // Temporary to pass the address of overloaded function.
+-    void (QButtonGroup::*buttonClicked)(int) = &QButtonGroup::idClicked;
+-    connect(unitsGroup, buttonClicked, [&framework](int i)
+-    {
+-      Units u = Units::Metric;
+-      switch (i)
+-      {
+-      case 0: u = Units::Metric; break;
+-      case 1: u = Units::Imperial; break;
+-      }
+-
+-      settings::Set(settings::kMeasurementUnits, u);
+-      framework.SetupMeasurementSystem();
+-    });
++struct PrefRowParts
++{
++  PrefRow * row = nullptr;
++  QLabel * title = nullptr;
++  QLabel * subtitle = nullptr;
++  IconBadge * badge = nullptr;
++};
++
++/// [badge] [title / subtitle / |below|] [|trailing|]
++PrefRowParts MakePrefRow(QWidget * parent, QString const & icon, QColor const & hue, QString const & title,
++                         QString const & subtitle, QWidget * trailing = nullptr, QWidget * below = nullptr)
++{
++  PrefRowParts parts;
++  parts.row = new PrefRow(parent);
++  auto * layout = new QHBoxLayout(parts.row);
++  layout->setContentsMargins(12, 10, 12, 10);
++  layout->setSpacing(14);
++
++  parts.badge = new IconBadge(icon, hue, 36, parts.row);
++  layout->addWidget(parts.badge, 0, below ? Qt::AlignTop : Qt::AlignVCenter);
++
++  auto * texts = new QVBoxLayout();
++  texts->setSpacing(1);
++  texts->setContentsMargins(0, 0, 0, 0);
++  parts.title = new QLabel(title, parts.row);
++  parts.title->setObjectName("prefRowTitle");
++  parts.title->setWordWrap(true);
++  texts->addWidget(parts.title);
++  if (!subtitle.isEmpty())
++  {
++    parts.subtitle = new QLabel(subtitle, parts.row);
++    parts.subtitle->setObjectName("prefRowSubtitle");
++    parts.subtitle->setWordWrap(true);
++    texts->addWidget(parts.subtitle);
+   }
+-
+-  QCheckBox * largeFontCheckBox = new QCheckBox(Tr("big_font"));
++  if (below)
+   {
+-    largeFontCheckBox->setChecked(framework.LoadLargeFontsSize());
+-    connect(largeFontCheckBox, &QCheckBox::toggled,
+-            [&framework](bool enabled) { framework.SetLargeFontsSize(enabled); });
++    texts->addSpacing(9);
++    texts->addWidget(below);
+   }
++  layout->addLayout(texts, 1);
++
++  if (trailing)
++    layout->addWidget(trailing, 0, below ? Qt::AlignTop : Qt::AlignVCenter);
++  return parts;
++}
+ 
+-  QCheckBox * transliterationCheckBox = new QCheckBox(Tr("transliteration_title"));
++/// A toggle row: the switch sits at the trailing edge and the whole row toggles it.
++PrefRowParts MakePrefSwitchRow(QWidget * parent, QString const & icon, QColor const & hue, QString const & title,
++                               QString const & subtitle, ToggleSwitch * toggle, QWidget * below = nullptr)
++{
++  PrefRowParts parts = MakePrefRow(parent, icon, hue, title, subtitle, toggle, below);
++  parts.row->SetOnClick([toggle]() { toggle->click(); });
++  return parts;
++}
++
++QWidget * MakePrefDivider(QWidget * parent)
++{
++  auto * holder = new QWidget(parent);
++  auto * layout = new QHBoxLayout(holder);
++  // Starts under the text, past the badge (layout margins are not mirrored in a right-to-left layout).
++  bool const rtl = parent->isRightToLeft();
++  layout->setContentsMargins(rtl ? 12 : 62, 0, rtl ? 62 : 12, 0);
++  auto * line = new QFrame(holder);
++  line->setObjectName("prefDivider");
++  line->setFixedHeight(1);
++  layout->addWidget(line);
++  return holder;
++}
++
++QFrame * MakePrefCard(QWidget * parent, std::initializer_list<QWidget *> rows)
++{
++  auto * card = new QFrame(parent);
++  card->setObjectName("prefCard");
++  auto * layout = new QVBoxLayout(card);
++  layout->setContentsMargins(6, 6, 6, 6);
++  layout->setSpacing(0);
++  bool first = true;
++  for (QWidget * row : rows)
+   {
+-    transliterationCheckBox->setChecked(framework.LoadTransliteration());
+-    connect(transliterationCheckBox, &QCheckBox::toggled, [&framework](bool enable)
+-    {
+-      framework.SaveTransliteration(enable);
+-      framework.AllowTransliteration(enable);
+-    });
++    if (!first)
++      layout->addWidget(MakePrefDivider(card));
++    first = false;
++    layout->addWidget(row);
+   }
++  return card;
++}
++
++QLabel * MakePrefSection(QWidget * parent, QString const & text)
++{
++  auto * label = new QLabel(text, parent);
++  label->setObjectName("prefSection");
++  return label;
++}
++
++QString PrefPercentText(int value)
++{
++  QLocale const locale;
++  // LEFT-TO-RIGHT ISOLATE keeps "70%" in order inside Hebrew text.
++  return QChar(0x2066) + locale.toString(value) + locale.percent() + QChar(0x2069);
++}
++
++QString BuildPrefsStyleSheet()
++{
++  UiColorSet const & c = UiColors();
++  bool const dark = IsDarkUi();
++  QString const window = CssColor(c.window);
++  QString const surface = CssColor(c.surface);
++  QString const raised = CssColor(dark ? QColor(0x35363A) : QColor(0xF8F9FA));
++  QString const field = CssColor(dark ? QColor(0x303134) : QColor(0xFFFFFF));
++  QString const text = CssColor(c.text);
++  QString const secondary = CssColor(c.textSecondary);
++  QString const disabled = CssColor(c.textDisabled);
++  QString const accent = CssColor(c.accent);
++  QString const accentText = CssColor(c.accentText);
++  QString const accentHover = CssColor(dark ? QColor(0xAECBFA) : QColor(0x1765CC));
++  QString const border = CssColor(c.border);
++  QString const fieldBorder = CssColor(dark ? QColor(255, 255, 255, 41) : QColor(0xDADCE0));
++  QString const divider = CssColor(c.divider);
++  QString const danger = CssColor(c.danger);
++  QString const track = CssColor(dark ? QColor(0x3C4043) : QColor(0xDADCE0));
++  QString const chevron = dark ? ":/modern/pref_chevron_dark.svg" : ":/modern/pref_chevron_light.svg";
++  QString const selection = CssColor(dark ? QColor(138, 180, 248, 60) : QColor(0xD2E3FC));
++  QString const scrollHandle = CssColor(dark ? QColor(0x5F6368) : QColor(0xDADCE0));
++
++  QString sheet = QStringLiteral(R"(
++QDialog#prefsDialog { background: @window; }
++QScrollArea#prefScroll { background: @window; border: none; }
++QWidget#prefViewport, QWidget#prefScrollBody { background: @window; }
++QScrollArea#prefScroll QScrollBar:vertical { background: transparent; width: 10px; margin: 4px 2px; }
++QScrollArea#prefScroll QScrollBar::handle:vertical { background: @scrollHandle; border-radius: 3px; min-height: 36px; }
++QScrollArea#prefScroll QScrollBar::add-line, QScrollArea#prefScroll QScrollBar::sub-line { height: 0; width: 0; }
++QScrollArea#prefScroll QScrollBar::add-page, QScrollArea#prefScroll QScrollBar::sub-page { background: transparent; }
++
++QWidget#prefHeader QLabel { background: transparent; }
++QWidget#prefHeader QLabel#prefHeaderTitle { color: #FFFFFF; font-size: 19pt; font-weight: 700; }
++QWidget#prefHeader QLabel#prefHeaderSubtitle { color: rgba(255, 255, 255, 225); font-size: 10pt; }
++QWidget#prefHeader QLabel#prefHeaderIcon { background: rgba(255, 255, 255, 235); border-radius: 26px; }
++QToolButton#prefHeaderClose {
++  background: rgba(255, 255, 255, 40); border: none; border-radius: 18px;
++  min-width: 36px; min-height: 36px; max-width: 36px; max-height: 36px; padding: 0;
++}
++QToolButton#prefHeaderClose:hover { background: rgba(255, 255, 255, 72); }
++QToolButton#prefHeaderClose:pressed { background: rgba(255, 255, 255, 98); }
++
++QLabel#prefSection { color: @accent; font-size: 10pt; font-weight: 600; padding: 14px 10px 6px 10px; background: transparent; }
++QFrame#prefCard { background: @surface; border: 1px solid @border; border-radius: 18px; }
++QFrame#prefRow { background: transparent; border: none; border-radius: 12px; }
++QFrame#prefRow[clickable="true"]:hover { background: @raised; }
++QFrame#prefDivider { background: @divider; border: none; }
++QLabel#prefRowTitle { color: @text; font-size: 10.5pt; background: transparent; }
++QLabel#prefRowTitle:disabled { color: @disabled; }
++QLabel#prefRowSubtitle { color: @secondary; font-size: 9pt; background: transparent; }
++QLabel#prefRowSubtitle:disabled { color: @disabled; }
++QLabel#prefValue { color: @accent; font-weight: 600; background: transparent; }
++QLabel#prefValue:disabled { color: @disabled; }
++QLabel#prefCaption { color: @secondary; font-size: 9pt; background: transparent; }
++QLabel#prefCaption:disabled { color: @disabled; }
++QLabel#prefNote { color: @secondary; font-size: 9pt; background: transparent; }
++QLabel#prefHint { color: @secondary; font-size: 9pt; background: transparent; }
++QLabel#prefHint[error="true"] { color: @danger; }
++
++QLineEdit#prefField, QComboBox#prefCombo, QSpinBox#prefSpin {
++  background: @field; color: @text; border: 1px solid @fieldBorder; border-radius: 10px;
++  padding: 7px 10px; min-height: 20px; font-size: 10pt;
++  selection-background-color: @selection; selection-color: @text;
++}
++QLineEdit#prefField:focus, QComboBox#prefCombo:focus, QSpinBox#prefSpin:focus { border: 2px solid @accent; padding: 6px 9px; }
++QLineEdit#prefField:disabled, QComboBox#prefCombo:disabled, QSpinBox#prefSpin:disabled { color: @disabled; }
++QComboBox#prefCombo { padding-right: 30px; }
++QComboBox#prefCombo:focus { padding-right: 29px; }
++QComboBox#prefCombo::drop-down {
++  subcontrol-origin: padding; subcontrol-position: center right; width: 28px; border: none; background: transparent;
++}
++QComboBox#prefCombo::down-arrow { image: url(@chevron); width: 16px; height: 16px; }
++QComboBox#prefCombo QAbstractItemView {
++  background: @field; color: @text; border: 1px solid @border; outline: 0; padding: 4px;
++  selection-background-color: @selection; selection-color: @text;
++}
++QComboBox#prefCombo QAbstractItemView::item { padding: 5px 10px; min-height: 22px; border-radius: 6px; }
++QComboBox#prefCombo QAbstractItemView::item:selected { background: @selection; color: @text; }
++QSpinBox#prefSpin { padding: 6px 4px; min-width: 56px; }
++QSpinBox#prefSpin:focus { padding: 5px 3px; }
++
++QToolButton#prefStep {
++  background: @field; border: 1px solid @fieldBorder; border-radius: 17px;
++  min-width: 34px; min-height: 34px; max-width: 34px; max-height: 34px; padding: 0;
++}
++QToolButton#prefStep:hover { background: @raised; border-color: @accent; }
++QToolButton#prefStep:disabled { background: transparent; }
++
++QSlider#prefSlider { min-height: 26px; background: transparent; }
++QSlider#prefSlider::groove:horizontal { height: 4px; border-radius: 2px; background: @track; }
++QSlider#prefSlider::sub-page:horizontal { height: 4px; border-radius: 2px; background: @accent; }
++QSlider#prefSlider::add-page:horizontal { height: 4px; border-radius: 2px; background: @track; }
++QSlider#prefSlider::handle:horizontal {
++  width: 18px; height: 18px; margin: -7px 0; border-radius: 9px; background: @accent; border: 3px solid @surface;
++}
++QSlider#prefSlider::handle:horizontal:hover { background: @accentHover; }
++QSlider#prefSlider::sub-page:horizontal:disabled, QSlider#prefSlider::handle:horizontal:disabled { background: @disabled; }
++
++QFrame#prefFooter { background: @window; border: none; border-top: 1px solid @divider; }
++QLabel#prefFooterText { color: @secondary; font-size: 9pt; background: transparent; }
++QPushButton#prefDone {
++  background: @accent; color: @accentText; border: none; border-radius: 19px; padding: 9px 30px;
++  font-size: 10.5pt; font-weight: 600; min-height: 20px;
++}
++QPushButton#prefDone:hover { background: @accentHover; }
++QPushButton#prefDone:focus { outline: none; }
++)");
++  std::pair<char const *, QString> const tokens[] = {
++      {"@window", window},       {"@surface", surface},   {"@raised", raised},
++      {"@fieldBorder", fieldBorder}, {"@field", field},   {"@text", text},
++      {"@secondary", secondary}, {"@disabled", disabled}, {"@accentText", accentText},
++      {"@accentHover", accentHover}, {"@accent", accent}, {"@border", border},
++      {"@divider", divider},     {"@danger", danger},     {"@track", track},
++      {"@chevron", chevron},     {"@selection", selection}, {"@scrollHandle", scrollHandle}};
++  // Longer tokens first where one is a prefix of another (@fieldBorder before @field, @accent* before @accent).
++  for (auto const & [token, value] : tokens)
++    sheet.replace(QLatin1String(token), value);
++  return sheet;
++}
++}  // namespace
++
++PreferencesDialog::PreferencesDialog(QWidget * parent, Framework & framework)
++  : QDialog(parent, Qt::WindowTitleHint | Qt::WindowSystemMenuHint | Qt::WindowCloseButtonHint)
++{
++  // The interface follows the map: a night map gets the dark interface.
++  ApplyUiTheme(IsDarkMapStyle(framework));
+ 
+-  QCheckBox * developerModeCheckBox = new QCheckBox(Tr("developer_mode"));
++  setObjectName("prefsDialog");
++  QIcon icon(":/ui/logo.png");
++  setWindowIcon(icon);
++  setWindowTitle(Tr("settings"));
++
++  auto * root = new QVBoxLayout(this);
++  root->setContentsMargins(0, 0, 0, 0);
++  root->setSpacing(0);
++
++  // Header ----------------------------------------------------------------------------------------------
++  auto * header = new ui::GradientBanner({QColor(0x1A73E8), QColor(0x4F5BD5), QColor(0x8E3BD9)}, false, this);
++  header->setObjectName("prefHeader");
++  header->setFixedHeight(112);
+   {
+-    bool developerMode;
+-    if (settings::Get(settings::kDeveloperMode, developerMode) && developerMode)
+-      developerModeCheckBox->setChecked(developerMode);
+-    connect(developerModeCheckBox, &QCheckBox::toggled,
+-            [](bool enabled) { settings::Set(settings::kDeveloperMode, enabled); });
++    auto * layout = new QHBoxLayout(header);
++    layout->setContentsMargins(24, 18, 18, 18);
++    layout->setSpacing(16);
++
++    auto * headerIcon = new QLabel(header);
++    headerIcon->setObjectName("prefHeaderIcon");
++    headerIcon->setFixedSize(52, 52);
++    headerIcon->setAlignment(Qt::AlignCenter);
++    headerIcon->setPixmap(dialogs::TintedIcon(":/modern/settings.svg", QColor(0x1A73E8), 28, devicePixelRatioF()));
++    layout->addWidget(headerIcon);
++
++    auto * texts = new QVBoxLayout();
++    texts->setSpacing(2);
++    auto * title = new QLabel(Tr("settings"), header);
++    title->setObjectName("prefHeaderTitle");
++    auto * subtitle =
++        new QLabel(UiText("שפה, תצוגת המפה ויחידות מידה במקום אחד", "Language, map display and units in one place"),
++                   header);
++    subtitle->setObjectName("prefHeaderSubtitle");
++    subtitle->setWordWrap(true);
++    texts->addStretch(1);
++    texts->addWidget(title);
++    texts->addWidget(subtitle);
++    texts->addStretch(1);
++    layout->addLayout(texts, 1);
++
++    auto * closeX = new QToolButton(header);
++    closeX->setObjectName("prefHeaderClose");
++    closeX->setIcon(QIcon(dialogs::TintedIcon(":/modern/close.svg", Qt::white, 20, devicePixelRatioF())));
++    closeX->setIconSize(QSize(20, 20));
++    closeX->setCursor(Qt::PointingHandCursor);
++    closeX->setToolTip(Tr("close"));
++    closeX->setFocusPolicy(Qt::NoFocus);
++    connect(closeX, &QToolButton::clicked, this, [this]() { done(0); });
++    layout->addWidget(closeX, 0, Qt::AlignTop);
+   }
+-
+-  QLabel * mapLanguageLabel = new QLabel(Tr("change_map_locale"));
++  root->addWidget(header);
++
++  // Scrollable body -------------------------------------------------------------------------------------
++  m_scroll = new QScrollArea(this);
++  m_scroll->setObjectName("prefScroll");
++  m_scroll->setWidgetResizable(true);
++  m_scroll->setFrameShape(QFrame::NoFrame);
++  m_scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
++  m_scroll->viewport()->setObjectName("prefViewport");
++  auto * body = new QWidget();
++  body->setObjectName("prefScrollBody");
++  auto * bodyLayout = new QVBoxLayout(body);
++  bodyLayout->setContentsMargins(20, 4, 20, 20);
++  bodyLayout->setSpacing(0);
++
++  // General: map language, transliteration ---------------------------------------------------------------
+   QComboBox * mapLanguageComboBox = new QComboBox();
+   {
++    mapLanguageComboBox->setObjectName("prefCombo");
++    mapLanguageComboBox->setCursor(Qt::PointingHandCursor);
++    mapLanguageComboBox->setMinimumWidth(190);
+     // The property maxVisibleItems is ignored for non-editable comboboxes in styles that
+     // return true for `QStyle::SH_ComboBox_Popup such as the Mac style or the Gtk+ Style.
+     // So we ensure that it returns false here.
+@@ -139,49 +435,33 @@ PreferencesDialog::PreferencesDialog(QWidget * parent, Framework & framework)
+     });
+   }
+ 
+-  QLabel * bookmarksPlacementLabel = new QLabel(Tr("bookmarks_text_placement_title"));
+-  QComboBox * bookmarksPlacementCB = new QComboBox();
++  ToggleSwitch * transliterationSwitch = new ToggleSwitch();
+   {
+-    using settings::Placement;
+-
+-    static_assert(static_cast<int>(Placement::Count) == 3);
+-    bookmarksPlacementCB->addItem(Tr("off"));
+-    bookmarksPlacementCB->addItem(Tr("show_to_the_right"));
+-    bookmarksPlacementCB->addItem(Tr("show_at_the_bottom"));
+-    bookmarksPlacementCB->setCurrentIndex(static_cast<int>(Framework::GetBookmarksTextPlacement()));
+-
+-    connect(bookmarksPlacementCB, &QComboBox::activated,
+-            [&framework](int index) { framework.SetBookmarksTextPlacement(static_cast<Placement>(index)); });
++    transliterationSwitch->setChecked(framework.LoadTransliteration());
++    connect(transliterationSwitch, &QAbstractButton::toggled, [&framework](bool enable)
++    {
++      framework.SaveTransliteration(enable);
++      framework.AllowTransliteration(enable);
++    });
+   }
+ 
+-  QButtonGroup * nightModeGroup = new QButtonGroup(this);
+-  QGroupBox * nightModeRadioBox = new QGroupBox(Tr("pref_map_style_title"));
++  auto languageRow = MakePrefRow(body, ":/modern/pref_language.svg", kPrefBlue, Tr("change_map_locale"),
++                                 UiText("השפה של שמות המקומות על המפה", "The language of place names on the map"),
++                                 mapLanguageComboBox);
++  auto translitRow = MakePrefSwitchRow(
++      body, ":/modern/pref_translit.svg", kPrefPurple, Tr("transliteration_title"),
++      UiText("כשאין שם בשפה שבחרת", "When a name is not available in your language"), transliterationSwitch);
++
++  // Map: night mode, label size, bookmark names, satellite imagery -----------------------------------------
++  auto * nightModeControl = new SegmentedControl({Tr("off"), Tr("on"), Tr("follow_system")});
+   {
+     using namespace style_utils;
+-    QHBoxLayout * layout = new QHBoxLayout();
+-
+-    auto const addButton = [&](QString const & text, NightMode mode)
+-    {
+-      QRadioButton * button = new QRadioButton(text);
+-      layout->addWidget(button);
+-      nightModeGroup->addButton(button, static_cast<int>(mode));
+-    };
+-
+-    addButton(Tr("off"), NightMode::Off);
+-    addButton(Tr("on"), NightMode::On);
+-    addButton(Tr("follow_system"), NightMode::System);
+-
+-    nightModeRadioBox->setLayout(layout);
+-
+     NightMode nightModeSetting = GetNightModeSetting();
+     if (nightModeSetting == NightMode::Off && MapStyleIsDark(framework.GetMapStyle()))
+       nightModeSetting = NightMode::On;
++    nightModeControl->SetCurrentIndex(static_cast<int>(nightModeSetting));
+ 
+-    if (QAbstractButton * button = nightModeGroup->button(static_cast<int>(nightModeSetting)))
+-      button->setChecked(true);
+-
+-    void (QButtonGroup::*buttonClicked)(int) = &QButtonGroup::idClicked;
+-    connect(nightModeGroup, buttonClicked, [&framework](int i)
++    nightModeControl->onActivated = [&framework](int i)
+     {
+       using namespace style_utils;
+       if (i < static_cast<int>(NightMode::Off) || i > static_cast<int>(NightMode::System))
+@@ -197,100 +477,416 @@ PreferencesDialog::PreferencesDialog(QWidget * parent, Framework & framework)
+       case NightMode::On: framework.SetMapStyle(GetDarkMapStyleVariant(currStyle)); break;
+       case NightMode::System: qt::common::ApplySystemNightMode(framework); break;
+       }
+-    });
++
++      // The interface follows the map style (themeChanged restyles this dialog).
++      ApplyUiTheme(IsDarkMapStyle(framework));
++    };
+   }
+ 
+-  QGroupBox * tilesBox = new QGroupBox(Tr("pref_bg_tiles_title"));
++  ToggleSwitch * largeFontSwitch = new ToggleSwitch();
+   {
+-    QVBoxLayout * layout = new QVBoxLayout();
++    largeFontSwitch->setChecked(framework.LoadLargeFontsSize());
++    connect(largeFontSwitch, &QAbstractButton::toggled,
++            [&framework](bool enabled) { framework.SetLargeFontsSize(enabled); });
++  }
+ 
+-    QLineEdit * urlEdit = new QLineEdit();
+-    urlEdit->setPlaceholderText("https://xxx.yyy/{z}/{x}/{y}.png");
+-    urlEdit->setText(QString::fromStdString(framework.GetBackgroundTilesURL()));
++  auto * bookmarksPlacementControl =
++      new SegmentedControl({Tr("off"), Tr("show_to_the_right"), Tr("show_at_the_bottom")});
++  {
++    using settings::Placement;
+ 
+-    QSpinBox * sizeSpin = new QSpinBox();
+-    sizeSpin->setRange(1, 1000);
+-    sizeSpin->setValue(static_cast<int>(framework.GetBackgroundTilesCacheSize()));
++    static_assert(static_cast<int>(Placement::Count) == 3);
++    bookmarksPlacementControl->SetCurrentIndex(static_cast<int>(Framework::GetBookmarksTextPlacement()));
++    bookmarksPlacementControl->onActivated = [&framework](int index)
++    { framework.SetBookmarksTextPlacement(static_cast<Placement>(index)); };
++  }
+ 
+-    // Opacity of vector area objects drawn over the imagery: 0 % hides them, 100 % is fully opaque.
+-    QSpinBox * opacitySpin = new QSpinBox();
+-    opacitySpin->setRange(0, 100);
+-    opacitySpin->setValue(static_cast<int>(framework.GetBackgroundTilesAreaOpacity()));
+-    opacitySpin->setSuffix(" " + QLocale().percent());
++  // Satellite imagery: the switch and the area opacity are everyday settings; the tile server URL and the
++  // cache size live in the Advanced card. All tile values are applied together when the dialog closes.
++  ToggleSwitch * tilesSwitch = new ToggleSwitch();
++  tilesSwitch->setChecked(framework.IsBackgroundTilesEnabled());
+ 
+-    QFormLayout * form = new QFormLayout();
+-    form->addRow(Tr("pref_bg_tiles_url_title"), urlEdit);
+-    form->addRow(Tr("pref_bg_tiles_size_title"), sizeSpin);
+-    form->addRow(Tr("pref_bg_tiles_opacity_title"), opacitySpin);
++  // Opacity of vector area objects drawn over the imagery: 0 % hides them, 100 % is fully opaque.
++  auto * opacityBox = new QWidget();
++  auto * opacitySlider = new QSlider(Qt::Horizontal, opacityBox);
++  auto * opacityValue = new QLabel(opacityBox);
++  auto * opacityCaption = new QLabel(Tr("pref_bg_tiles_opacity_title"), opacityBox);
++  {
++    opacityBox->setObjectName("prefOpacityBox");
++    auto * layout = new QVBoxLayout(opacityBox);
++    layout->setContentsMargins(0, 0, 0, 0);
++    layout->setSpacing(2);
++    auto * line = new QHBoxLayout();
++    opacityCaption->setObjectName("prefCaption");
++    opacityValue->setObjectName("prefValue");
++    line->addWidget(opacityCaption, 1);
++    line->addWidget(opacityValue);
++    layout->addLayout(line);
++
++    opacitySlider->setObjectName("prefSlider");
++    opacitySlider->setRange(0, 100);
++    opacitySlider->setPageStep(10);
++    opacitySlider->setCursor(Qt::PointingHandCursor);
++    opacitySlider->setValue(static_cast<int>(framework.GetBackgroundTilesAreaOpacity()));
++    opacityValue->setText(PrefPercentText(opacitySlider->value()));
++    connect(opacitySlider, &QSlider::valueChanged, opacityValue,
++            [opacityValue](int value) { opacityValue->setText(PrefPercentText(value)); });
++    layout->addWidget(opacitySlider);
++  }
+ 
+-    QCheckBox * enableCheckBox = new QCheckBox(Tr("pref_bg_tiles_title"));
+-    enableCheckBox->setChecked(framework.IsBackgroundTilesEnabled());
+-    auto const updateEnabled = [urlEdit, sizeSpin, opacitySpin](bool en)
++  auto nightRow = MakePrefRow(body, ":/modern/pref_night.svg", kPrefIndigo, Tr("pref_map_style_title"),
++                              UiText("במצב לילה גם הממשק עובר לגוון כהה", "In night mode the interface turns dark too"),
++                              nullptr, nightModeControl);
++  auto fontRow = MakePrefSwitchRow(body, ":/modern/pref_font.svg", kPrefOrange, Tr("big_font"),
++                                   UiText("קל יותר לקרוא בתנועה", "Easier to read on the go"), largeFontSwitch);
++  auto bookmarksRow = MakePrefRow(body, ":/modern/bookmark.svg", kPrefPink, Tr("bookmarks_text_placement_title"),
++                                  QString(), nullptr, bookmarksPlacementControl);
++  auto tilesRow = MakePrefSwitchRow(
++      body, ":/modern/pref_satellite.svg", kPrefTeal, Tr("pref_bg_tiles_title"),
++      UiText("שכבת תמונות ממקור אריחים משלך", "An imagery layer from your own tile source"), tilesSwitch, opacityBox);
++  // The slider sits inside the clickable row: clicks around it must not toggle the layer.
++  opacityBox->setProperty("prefNoToggle", true);
++
++  // Navigation: measurement units --------------------------------------------------------------------------
++  auto * unitsControl = new SegmentedControl({Tr("kilometres"), Tr("miles")});
++  {
++    Units u;
++    if (!settings::Get(settings::kMeasurementUnits, u))
+     {
+-      urlEdit->setEnabled(en);
+-      sizeSpin->setEnabled(en);
+-      opacitySpin->setEnabled(en);
++      // Set default measurement from system locale
++      if (QLocale::system().measurementSystem() == QLocale::MetricSystem)
++        u = Units::Metric;
++      else
++        u = Units::Imperial;
++    }
++    unitsControl->SetCurrentIndex(static_cast<int>(u));
++
++    unitsControl->onActivated = [&framework](int i)
++    {
++      Units u = Units::Metric;
++      switch (i)
++      {
++      case 0: u = Units::Metric; break;
++      case 1: u = Units::Imperial; break;
++      }
++
++      settings::Set(settings::kMeasurementUnits, u);
++      framework.SetupMeasurementSystem();
+     };
+-    updateEnabled(enableCheckBox->isChecked());
+-    // Only update the field availability live; the values are applied once when the dialog closes.
+-    connect(enableCheckBox, &QCheckBox::toggled, updateEnabled);
++  }
++  auto unitsRow = MakePrefRow(body, ":/modern/pref_units.svg", kPrefGreen, Tr("measurement_units"),
++                              UiText("למרחקים, למהירות ולסרגל המפה", "For distances, speeds and the map ruler"),
++                              unitsControl);
++
++  // Advanced: tile server, cache size, developer mode -------------------------------------------------------
++  auto * urlBox = new QWidget();
++  auto * urlEdit = new QLineEdit(urlBox);
++  auto * urlHint = new QLabel(urlBox);
++  {
++    auto * layout = new QVBoxLayout(urlBox);
++    layout->setContentsMargins(0, 0, 0, 0);
++    layout->setSpacing(6);
++    urlEdit->setObjectName("prefField");
++    urlEdit->setPlaceholderText("https://xxx.yyy/{z}/{x}/{y}.png");
++    urlEdit->setText(QString::fromStdString(framework.GetBackgroundTilesURL()));
++    // A URL reads left to right even in a Hebrew interface.
++    urlEdit->setLayoutDirection(Qt::LeftToRight);
++    urlEdit->setClearButtonEnabled(true);
++    urlHint->setObjectName("prefHint");
++    urlHint->setWordWrap(true);
++    layout->addWidget(urlEdit);
++    layout->addWidget(urlHint);
++  }
+ 
+-    // Apply all tile settings together when the Preferences dialog is closed.
+-    connect(this, &QDialog::finished, [&framework, enableCheckBox, urlEdit, sizeSpin, opacitySpin](int)
++  auto * sizeStepper = new QWidget();
++  auto * sizeSpin = new QSpinBox(sizeStepper);
++  auto * sizeMinus = new QToolButton(sizeStepper);
++  auto * sizePlus = new QToolButton(sizeStepper);
++  {
++    auto * layout = new QHBoxLayout(sizeStepper);
++    layout->setContentsMargins(0, 0, 0, 0);
++    layout->setSpacing(6);
++    sizeSpin->setObjectName("prefSpin");
++    sizeSpin->setRange(1, 1000);
++    sizeSpin->setValue(static_cast<int>(framework.GetBackgroundTilesCacheSize()));
++    sizeSpin->setButtonSymbols(QAbstractSpinBox::NoButtons);
++    sizeSpin->setAlignment(Qt::AlignCenter);
++    sizeSpin->setLayoutDirection(Qt::LeftToRight);
++    sizeSpin->setAccelerated(true);
++    for (auto * button : {sizeMinus, sizePlus})
+     {
+-      framework.SetBackgroundTiles(enableCheckBox->isChecked(), urlEdit->text().toStdString(),
+-                                   static_cast<uint32_t>(sizeSpin->value()),
+-                                   static_cast<uint32_t>(opacitySpin->value()));
+-    });
++      button->setObjectName("prefStep");
++      button->setAutoRepeat(true);
++      button->setAutoRepeatDelay(350);
++      button->setAutoRepeatInterval(60);
++      button->setCursor(Qt::PointingHandCursor);
++      button->setFocusPolicy(Qt::NoFocus);
++      button->setIconSize(QSize(18, 18));
++    }
++    sizeMinus->setProperty("iconPath", QStringLiteral(":/modern/minus.svg"));
++    sizePlus->setProperty("iconPath", QStringLiteral(":/modern/plus.svg"));
++    connect(sizeMinus, &QToolButton::clicked, sizeSpin, &QSpinBox::stepDown);
++    connect(sizePlus, &QToolButton::clicked, sizeSpin, &QSpinBox::stepUp);
++    layout->addWidget(sizeMinus);
++    layout->addWidget(sizeSpin);
++    layout->addWidget(sizePlus);
++  }
+ 
+-    QLabel * disclaimer = new QLabel(Tr("pref_bg_tiles_disclaimer"));
+-    disclaimer->setWordWrap(true);
++  auto * disclaimer = new QLabel(Tr("pref_bg_tiles_disclaimer"));
++  disclaimer->setObjectName("prefNote");
++  disclaimer->setWordWrap(true);
++  // Aligned with the row texts, past the badges.
++  disclaimer->setContentsMargins(body->isRightToLeft() ? 12 : 62, 0, body->isRightToLeft() ? 62 : 12, 8);
+ 
+-    layout->addWidget(enableCheckBox);
+-    layout->addLayout(form);
+-    layout->addWidget(disclaimer);
+-    tilesBox->setLayout(layout);
++  ToggleSwitch * developerModeSwitch = new ToggleSwitch();
++  {
++    bool developerMode;
++    if (settings::Get(settings::kDeveloperMode, developerMode) && developerMode)
++      developerModeSwitch->setChecked(developerMode);
++    connect(developerModeSwitch, &QAbstractButton::toggled,
++            [](bool enabled) { settings::Set(settings::kDeveloperMode, enabled); });
+   }
+ 
+ #ifdef BUILD_DESIGNER
+-  QCheckBox * indexRegenCheckBox = new QCheckBox(Tr("enable_auto_regeneration_geometry_index"));
++  ToggleSwitch * indexRegenSwitch = new ToggleSwitch();
+   {
+     bool enabled = false;
+     if (!settings::Get(kEnabledAutoRegenGeomIndex, enabled))
+       settings::Set(kEnabledAutoRegenGeomIndex, false);
+-    indexRegenCheckBox->setChecked(enabled);
+-    connect(indexRegenCheckBox, &QCheckBox::toggled,
++    indexRegenSwitch->setChecked(enabled);
++    connect(indexRegenSwitch, &QAbstractButton::toggled,
+             [](bool enabled) { settings::Set(kEnabledAutoRegenGeomIndex, enabled); });
+   }
+ #endif
+ 
+-  QHBoxLayout * bottomLayout = new QHBoxLayout();
++  auto urlRow = MakePrefRow(body, ":/modern/pref_server.svg", kPrefBlue, Tr("pref_bg_tiles_url_title"), QString(),
++                            nullptr, urlBox);
++  auto sizeRow = MakePrefRow(body, ":/modern/pref_storage.svg", kPrefOrange, Tr("pref_bg_tiles_size_title"), QString(),
++                             sizeStepper);
++  auto devRow = MakePrefSwitchRow(body, ":/modern/pref_code.svg", kPrefGray, Tr("developer_mode"),
++                                  UiText("כלים נוספים לבדיקה ולאיתור תקלות", "Extra tools for testing and debugging"),
++                                  developerModeSwitch);
++
++  auto * advancedBody = new QWidget(body);
++  {
++    auto * layout = new QVBoxLayout(advancedBody);
++    layout->setContentsMargins(0, 0, 0, 0);
++    layout->setSpacing(0);
++    layout->addWidget(MakePrefDivider(advancedBody));
++    layout->addWidget(urlRow.row);
++    layout->addWidget(sizeRow.row);
++    layout->addWidget(disclaimer);
++    layout->addWidget(MakePrefDivider(advancedBody));
++    layout->addWidget(devRow.row);
++#ifdef BUILD_DESIGNER
++    auto regenRow = MakePrefSwitchRow(advancedBody, ":/modern/dlg_retry.svg", kPrefGray,
++                                      Tr("enable_auto_regeneration_geometry_index"), QString(), indexRegenSwitch);
++    layout->addWidget(MakePrefDivider(advancedBody));
++    layout->addWidget(regenRow.row);
++#endif
++  }
++  advancedBody->setVisible(false);
++  advancedBody->setMaximumHeight(0);
++
++  auto * advancedChevron = new ui::ExpandChevron();
++  QString const showAdvanced = UiText("הצג אפשרויות מתקדמות", "Show advanced options");
++  QString const hideAdvanced = UiText("הסתר אפשרויות מתקדמות", "Hide advanced options");
++  auto advancedRow = MakePrefRow(
++      body, ":/modern/pref_advanced.svg", kPrefGray, showAdvanced,
++      UiText("שרת אריחים, מטמון ומצב מפתחים", "Tile server, cache and developer mode"), advancedChevron);
++  QLabel * advancedTitle = advancedRow.title;
++  auto const setAdvancedExpanded = [advancedBody, advancedChevron, advancedTitle, showAdvanced, hideAdvanced](bool expand)
++  {
++    if (expand == advancedBody->property("expanded").toBool())
++      return;
++    advancedBody->setProperty("expanded", expand);
++    advancedTitle->setText(expand ? hideAdvanced : showAdvanced);
++    advancedChevron->SetExpanded(expand);
++    ui::AnimateExpand(advancedBody, expand);
++  };
++  advancedRow.row->SetOnClick([advancedBody, setAdvancedExpanded]()
++                              { setAdvancedExpanded(!advancedBody->property("expanded").toBool()); });
++
++  // Tiles: field availability and the URL hint follow the switch live; values are applied on close. -----
++  auto const updateUrlHint = [urlEdit, urlHint, tilesSwitch]()
++  {
++    std::string const url = urlEdit->text().trimmed().toStdString();
++    bool const on = tilesSwitch->isChecked();
++    if (on && url.empty())
++    {
++      urlHint->setText(UiText("הזן כתובת שרת כדי שתמונות הלוויין יוצגו.", "Enter a server URL to show the imagery."));
++      urlHint->setProperty("error", false);
++      urlHint->setVisible(true);
++    }
++    else if (!url.empty() && !Framework::IsWellFormedBackgroundTilesURL(url))
++    {
++      urlHint->setText(UiText("הכתובת לא תקינה: נדרשים %1 ו־%2.", "This URL looks wrong: it needs %1 and %2.")
++                           .arg(QChar(0x2066) + QStringLiteral("http(s)://") + QChar(0x2069),
++                                QChar(0x2066) + QStringLiteral("{z}/{x}/{y}") + QChar(0x2069)));
++      urlHint->setProperty("error", true);
++      urlHint->setVisible(true);
++    }
++    else
++    {
++      urlHint->setVisible(false);
++    }
++    urlHint->style()->unpolish(urlHint);
++    urlHint->style()->polish(urlHint);
++  };
++
++  auto const updateEnabled = [urlEdit, sizeStepper, opacityBox, updateUrlHint](bool en)
+   {
+-    QPushButton * closeButton = new QPushButton(Tr("close"));
+-    closeButton->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
++    urlEdit->setEnabled(en);
++    sizeStepper->setEnabled(en);
++    opacityBox->setEnabled(en);
++    updateUrlHint();
++  };
++  updateEnabled(tilesSwitch->isChecked());
++  // Only update the field availability live; the values are applied once when the dialog closes.
++  connect(tilesSwitch, &QAbstractButton::toggled, this, updateEnabled);
++  connect(urlEdit, &QLineEdit::textChanged, this, updateUrlHint);
++  // Turning the layer on without a server: open the Advanced card on the URL field.
++  connect(tilesSwitch, &QAbstractButton::toggled, this, [this, urlEdit, setAdvancedExpanded](bool on)
++  {
++    if (!on || !urlEdit->text().trimmed().isEmpty())
++      return;
++    setAdvancedExpanded(true);
++    QTimer::singleShot(260, this, [this, urlEdit]()
++    {
++      m_scroll->ensureWidgetVisible(urlEdit, 20, 60);
++      urlEdit->setFocus(Qt::OtherFocusReason);
++    });
++  });
++
++  // Apply all tile settings together when the Preferences dialog is closed.
++  connect(this, &QDialog::finished, [&framework, tilesSwitch, urlEdit, sizeSpin, opacitySlider](int)
++  {
++    framework.SetBackgroundTiles(tilesSwitch->isChecked(), urlEdit->text().toStdString(),
++                                 static_cast<uint32_t>(sizeSpin->value()),
++                                 static_cast<uint32_t>(opacitySlider->value()));
++  });
++
++  // Cards -----------------------------------------------------------------------------------------------
++  auto const addSection = [&](QString const & title, QFrame * card)
++  {
++    bodyLayout->addWidget(MakePrefSection(body, title));
++    bodyLayout->addWidget(card);
++    m_cards.emplace_back(card);
++  };
++  addSection(UiText("כללי", "General"), MakePrefCard(body, {languageRow.row, translitRow.row}));
++  addSection(UiText("מפה", "Map"), MakePrefCard(body, {nightRow.row, fontRow.row, bookmarksRow.row, tilesRow.row}));
++  addSection(UiText("ניווט", "Navigation"), MakePrefCard(body, {unitsRow.row}));
++  {
++    auto * advancedCard = MakePrefCard(body, {advancedRow.row});
++    advancedCard->layout()->addWidget(advancedBody);
++    addSection(UiText("מתקדם", "Advanced"), advancedCard);
++  }
++  bodyLayout->addStretch(1);
++  m_scroll->setWidget(body);
++  root->addWidget(m_scroll, 1);
++
++  // Footer ----------------------------------------------------------------------------------------------
++  auto * footer = new QFrame(this);
++  footer->setObjectName("prefFooter");
++  {
++    auto * layout = new QHBoxLayout(footer);
++    layout->setContentsMargins(24, 12, 20, 14);
++    layout->setSpacing(12);
++    auto * note = new QLabel(UiText("השינויים נשמרים אוטומטית", "Changes are saved automatically"), footer);
++    note->setObjectName("prefFooterText");
++    layout->addWidget(note, 1);
++
++    QPushButton * closeButton = new QPushButton(Tr("close"), footer);
++    closeButton->setObjectName("prefDone");
++    closeButton->setCursor(Qt::PointingHandCursor);
+     closeButton->setDefault(true);
+     connect(closeButton, &QAbstractButton::clicked, [this]() { done(0); });
++    layout->addWidget(closeButton);
++  }
++  root->addWidget(footer);
++
++  ApplyPrefsStyle();
++  connect(&UiThemeEvents(), &UiThemeSignals::themeChanged, this, [this](bool) { ApplyPrefsStyle(); });
++
++  // Fits a 1024 x 700 screen: the body scrolls when the screen is short.
++  QScreen const * screen = parent ? parent->screen() : QGuiApplication::primaryScreen();
++  QRect const avail = screen ? screen->availableGeometry() : QRect(0, 0, 1024, 700);
++  int const width = std::min(640, avail.width() - 32);
++  int const height = std::min(body->sizeHint().height() + 112 + 70, avail.height() - 64);
++  setMinimumSize(std::min(460, width), std::min(420, height));
++  resize(width, height);
++}
+ 
+-    bottomLayout->addStretch(1);
+-    bottomLayout->setSpacing(0);
+-    bottomLayout->addWidget(closeButton);
++void PreferencesDialog::ApplyPrefsStyle()
++{
++  setStyleSheet(BuildPrefsStyleSheet());
++  for (QToolButton * step : findChildren<QToolButton *>("prefStep"))
++    step->setIcon(QIcon(dialogs::TintedIcon(step->property("iconPath").toString(), UiColors().accent, 18,
++                                            devicePixelRatioF())));
++  // Custom-painted parts read the theme colors on their next paint.
++  for (QWidget * child : findChildren<QWidget *>())
++    child->update();
++}
++
++void PreferencesDialog::FitToScreen()
++{
++  QWidget const * anchor = parentWidget() ? parentWidget()->window() : nullptr;
++  QScreen const * screen = anchor ? anchor->screen() : this->screen();
++  if (!screen)
++    return;
++  QRect const avail = screen->availableGeometry();
++  QRect frame = frameGeometry();
++  int const frameExtra = frame.height() - height();
++  if (frame.height() > avail.height())
++  {
++    resize(width(), avail.height() - frameExtra);
++    frame = frameGeometry();
+   }
++  QPoint center = anchor ? anchor->frameGeometry().center() : avail.center();
++  QPoint topLeft(center.x() - frame.width() / 2, center.y() - frame.height() / 2);
++  topLeft.setX(std::clamp(topLeft.x(), avail.left(), std::max(avail.left(), avail.right() - frame.width() + 1)));
++  topLeft.setY(std::clamp(topLeft.y(), avail.top(), std::max(avail.top(), avail.bottom() - frame.height() + 1)));
++  move(topLeft);
++}
+ 
+-  QVBoxLayout * finalLayout = new QVBoxLayout();
+-  finalLayout->addWidget(unitsRadioBox);
+-  finalLayout->addWidget(largeFontCheckBox);
+-  finalLayout->addWidget(transliterationCheckBox);
+-  finalLayout->addWidget(developerModeCheckBox);
+-  finalLayout->addWidget(mapLanguageLabel);
+-  finalLayout->addWidget(mapLanguageComboBox);
+-  finalLayout->addWidget(bookmarksPlacementLabel);
+-  finalLayout->addWidget(bookmarksPlacementCB);
+-  finalLayout->addWidget(nightModeRadioBox);
+-  finalLayout->addWidget(tilesBox);
+-#ifdef BUILD_DESIGNER
+-  finalLayout->addWidget(indexRegenCheckBox);
+-#endif
+-  finalLayout->addLayout(bottomLayout);
+-  setLayout(finalLayout);
++void PreferencesDialog::showEvent(QShowEvent * event)
++{
++  QDialog::showEvent(event);
++  if (m_shown)
++    return;
++  m_shown = true;
++
++  FitToScreen();
++  // Once the window manager has added the frame, check again.
++  QTimer::singleShot(0, this, [this]() { FitToScreen(); });
++
++  // The cards fade in one after another.
++  int delay = 0;
++  for (auto const & card : m_cards)
++  {
++    if (!card)
++      continue;
++    auto * effect = new QGraphicsOpacityEffect(card);
++    effect->setOpacity(0.0);
++    card->setGraphicsEffect(effect);
++
++    auto * group = new QSequentialAnimationGroup(card);
++    group->addPause(delay);
++    auto * fade = new QPropertyAnimation(effect, "opacity", group);
++    fade->setDuration(260);
++    fade->setStartValue(0.0);
++    fade->setEndValue(1.0);
++    fade->setEasingCurve(QEasingCurve::OutCubic);
++    group->addAnimation(fade);
++    QPointer<QFrame> guard = card;
++    connect(group, &QAbstractAnimation::finished, card, [guard]()
++    {
++      // Effects render through an offscreen buffer: drop it once the card is in.
++      if (guard)
++        guard->setGraphicsEffect(nullptr);
++    });
++    group->start(QAbstractAnimation::DeleteWhenStopped);
++    delay += 70;
++  }
+ }
+ }  // namespace qt
+diff --git a/qt/preferences_dialog.hpp b/qt/preferences_dialog.hpp
+index 4cb23a296f..e1d6b90ca9 100644
+--- a/qt/preferences_dialog.hpp
++++ b/qt/preferences_dialog.hpp
+@@ -1,10 +1,15 @@
+ #pragma once
+ 
+ #include <string>
++#include <vector>
+ 
++#include <QtCore/QPointer>
+ #include <QtWidgets/QDialog>
+ 
+ class Framework;
++class QFrame;
++class QScrollArea;
++class QShowEvent;
+ 
+ namespace qt
+ {
+@@ -16,6 +21,19 @@ class PreferencesDialog : public QDialog
+ 
+ public:
+   PreferencesDialog(QWidget * parent, Framework & framework);
++
++protected:
++  void showEvent(QShowEvent * event) override;
++
++private:
++  /// Re-sets the dialog stylesheet from the current theme colors.
++  void ApplyPrefsStyle();
++  /// Keeps the whole window on the screen of its parent.
++  void FitToScreen();
++
++  QScrollArea * m_scroll = nullptr;
++  std::vector<QPointer<QFrame>> m_cards;
++  bool m_shown = false;
+ };
+ }  // namespace qt
+ 
+diff --git a/qt/res/modern/about_copy.svg b/qt/res/modern/about_copy.svg
+new file mode 100644
+index 0000000000..90ca7f3d50
+--- /dev/null
++++ b/qt/res/modern/about_copy.svg
+@@ -0,0 +1 @@
++<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="48" height="48"><rect x='8.5' y='8.5' width='11.5' height='11.5' rx='2' fill='none' stroke='#3C4043' stroke-width='1.9' stroke-linecap='round' stroke-linejoin='round'/><path d='M15.5 8.5V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v7.5a2 2 0 0 0 2 2h2.5' fill='none' stroke='#3C4043' stroke-width='1.9' stroke-linecap='round' stroke-linejoin='round'/></svg>
+diff --git a/qt/res/modern/about_heart.svg b/qt/res/modern/about_heart.svg
+new file mode 100644
+index 0000000000..98f6f94e75
+--- /dev/null
++++ b/qt/res/modern/about_heart.svg
+@@ -0,0 +1 @@
++<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="48" height="48"><path d='M12 20s-7.5-4.4-7.5-10A4.3 4.3 0 0 1 12 7.4 4.3 4.3 0 0 1 19.5 10c0 5.6-7.5 10-7.5 10z' fill='none' stroke='#3C4043' stroke-width='1.9' stroke-linecap='round' stroke-linejoin='round'/></svg>
+diff --git a/qt/res/modern/about_license.svg b/qt/res/modern/about_license.svg
+new file mode 100644
+index 0000000000..f9eb6f902f
+--- /dev/null
++++ b/qt/res/modern/about_license.svg
+@@ -0,0 +1 @@
++<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="48" height="48"><path d='M14 3.5H7a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8.5z' fill='none' stroke='#3C4043' stroke-width='1.9' stroke-linecap='round' stroke-linejoin='round'/><path d='M14 3.5v5h5M8.5 12.5h7M8.5 16h5' fill='none' stroke='#3C4043' stroke-width='1.9' stroke-linecap='round' stroke-linejoin='round'/></svg>
+diff --git a/qt/res/modern/about_shield.svg b/qt/res/modern/about_shield.svg
+new file mode 100644
+index 0000000000..37f7e9c6d0
+--- /dev/null
++++ b/qt/res/modern/about_shield.svg
+@@ -0,0 +1 @@
++<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="48" height="48"><path d='M12 3l7.5 3v5.5c0 4.6-3.2 8.3-7.5 9.5-4.3-1.2-7.5-4.9-7.5-9.5V6z' fill='none' stroke='#3C4043' stroke-width='1.9' stroke-linecap='round' stroke-linejoin='round'/><path d='M8.8 12.2l2.2 2.2 4.3-4.4' fill='none' stroke='#3C4043' stroke-width='1.9' stroke-linecap='round' stroke-linejoin='round'/></svg>
 diff --git a/qt/res/modern/bike.svg b/qt/res/modern/bike.svg
 new file mode 100644
 index 0000000000..f6f6f3fc93
@@ -3141,6 +5094,75 @@ index 0000000000..4943ad3815
 +++ b/qt/res/modern/close.svg
 @@ -0,0 +1 @@
 +<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="48" height="48"><path d='m6.4 5 5.6 5.6L17.6 5 19 6.4 13.4 12l5.6 5.6-1.4 1.4-5.6-5.6L6.4 19 5 17.6l5.6-5.6L5 6.4z' fill='#5F6368'/></svg>
+diff --git a/qt/res/modern/dialogs-dark.qss b/qt/res/modern/dialogs-dark.qss
+new file mode 100644
+index 0000000000..dce9384468
+--- /dev/null
++++ b/qt/res/modern/dialogs-dark.qss
+@@ -0,0 +1,63 @@
++
++/* Dark additions to dialogs.qss: appended after it in the dark theme (see qt::DialogStyleSheet()),
++   so every rule here overrides the light rule with the same selector. */
++
++QDialog#downloadManager, QDialog#myPlaces, QDialog#onboarding { background: #202124; }
++
++QFrame#dlgHeader {
++  background: qlineargradient(x1: 0, y1: 0, x2: 1, y2: 1, stop: 0 #174EA6, stop: 0.6 #1A5FA8, stop: 1 #0E7C8C);
++}
++QDialog#myPlaces QFrame#dlgHeader {
++  background: qlineargradient(x1: 0, y1: 0, x2: 1, y2: 1, stop: 0 #174EA6, stop: 0.55 #3F43A6, stop: 1 #6A23AE);
++}
++QLineEdit#dlgSearch {
++  background: #303134; color: #E8EAED;
++  selection-background-color: rgba(138, 180, 248, 0.35); selection-color: #FFFFFF;
++}
++
++QFrame#dlgBanner { background: rgba(138, 180, 248, 0.16); }
++QFrame#dlgBanner QLabel { color: #AECBFA; }
++
++QTreeView#dlgList { background: #202124; selection-color: #E8EAED; }
++QTreeView#dlgList QScrollBar::handle:vertical { background: #5F6368; }
++QTreeView#dlgList QScrollBar::handle:vertical:hover { background: #80868B; }
++
++QWidget#dlgEmpty { background: #202124; }
++QLabel#dlgEmptyIcon { background: #303134; }
++QLabel#dlgEmptyTitle { color: #E8EAED; }
++QLabel#dlgEmptyText { color: #9AA0A6; }
++
++QFrame#dlgFooter { background: #202124; border-top: 1px solid rgba(255, 255, 255, 0.10); }
++QLabel#dlgFooterText { color: #9AA0A6; }
++QPushButton#dlgFlat { color: #8AB4F8; }
++QPushButton#dlgFlat:hover { background: rgba(138, 180, 248, 0.12); }
++QPushButton#dlgFlat:pressed { background: rgba(138, 180, 248, 0.20); }
++QPushButton#dlgPrimary { background: #8AB4F8; color: #202124; }
++QPushButton#dlgPrimary:hover { background: #AECBFA; }
++QPushButton#dlgPrimary:pressed { background: #C2D7FB; }
++
++QMenu#dlgMenu { background: #303134; border: 1px solid rgba(255, 255, 255, 0.12); }
++QMenu#dlgMenu::item { color: #E8EAED; }
++QMenu#dlgMenu::item:selected { background: #3C4043; }
++QMenu#dlgMenu::item:disabled { color: #5F6368; }
++QMenu#dlgMenu::separator { background: rgba(255, 255, 255, 0.10); }
++
++QMessageBox QLabel { color: #E8EAED; }
++QPushButton#dlgDanger { background: #F28B82; color: #202124; }
++QPushButton#dlgDanger:hover { background: #F6AEA9; }
++
++QLabel#obLogo { background: #FFFFFF; }
++QWidget#obBody { background: #202124; }
++QLabel#obFeatureTitle { color: #E8EAED; }
++QLabel#obFeatureText { color: #9AA0A6; }
++QPushButton#obLater { color: #8AB4F8; }
++QPushButton#obLater:hover { background: rgba(138, 180, 248, 0.12); }
++QLabel#obHint { color: #9AA0A6; }
++
++QPushButton#dlgOutline { background: #303134; color: #8AB4F8; border: 1px solid rgba(255, 255, 255, 0.12); }
++QPushButton#dlgOutline:hover { background: #3C4043; border-color: rgba(138, 180, 248, 0.45); }
++
++QDialog#dlgConfirm { background: #292A2D; }
++QLabel#dlgConfirmIcon { background: rgba(242, 139, 130, 0.18); }
++QLabel#dlgConfirmTitle { color: #E8EAED; }
++QLabel#dlgConfirmText { color: #9AA0A6; }
 diff --git a/qt/res/modern/dialogs.qss b/qt/res/modern/dialogs.qss
 new file mode 100644
 index 0000000000..6db086865f
@@ -3441,6 +5463,111 @@ index 0000000000..5ab98211b9
 +++ b/qt/res/modern/plus.svg
 @@ -0,0 +1 @@
 +<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="48" height="48"><path d='M11 5h2v6h6v2h-6v6h-2v-6H5v-2h6z' fill='#3C4043'/></svg>
+diff --git a/qt/res/modern/pref_advanced.svg b/qt/res/modern/pref_advanced.svg
+new file mode 100644
+index 0000000000..69f8cadca3
+--- /dev/null
++++ b/qt/res/modern/pref_advanced.svg
+@@ -0,0 +1 @@
++<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="48" height="48"><path d='M4 7h9M17 7h3M4 17h3M11 17h9' fill='none' stroke='#3C4043' stroke-width='1.9' stroke-linecap='round' stroke-linejoin='round'/><circle cx='15' cy='7' r='2.2' fill='none' stroke='#3C4043' stroke-width='1.9' stroke-linecap='round' stroke-linejoin='round'/><circle cx='9' cy='17' r='2.2' fill='none' stroke='#3C4043' stroke-width='1.9' stroke-linecap='round' stroke-linejoin='round'/></svg>
+diff --git a/qt/res/modern/pref_chevron.svg b/qt/res/modern/pref_chevron.svg
+new file mode 100644
+index 0000000000..7b6d66b11f
+--- /dev/null
++++ b/qt/res/modern/pref_chevron.svg
+@@ -0,0 +1 @@
++<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="48" height="48"><path d='M6.5 9.5l5.5 5.5 5.5-5.5' fill='none' stroke='#3C4043' stroke-width='2.1' stroke-linecap='round' stroke-linejoin='round'/></svg>
+diff --git a/qt/res/modern/pref_chevron_dark.svg b/qt/res/modern/pref_chevron_dark.svg
+new file mode 100644
+index 0000000000..11cc53df59
+--- /dev/null
++++ b/qt/res/modern/pref_chevron_dark.svg
+@@ -0,0 +1 @@
++<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="48" height="48"><path d='M6.5 9.5l5.5 5.5 5.5-5.5' fill='none' stroke='#9AA0A6' stroke-width='2.1' stroke-linecap='round' stroke-linejoin='round'/></svg>
+diff --git a/qt/res/modern/pref_chevron_light.svg b/qt/res/modern/pref_chevron_light.svg
+new file mode 100644
+index 0000000000..270097e6e9
+--- /dev/null
++++ b/qt/res/modern/pref_chevron_light.svg
+@@ -0,0 +1 @@
++<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="48" height="48"><path d='M6.5 9.5l5.5 5.5 5.5-5.5' fill='none' stroke='#5F6368' stroke-width='2.1' stroke-linecap='round' stroke-linejoin='round'/></svg>
+diff --git a/qt/res/modern/pref_code.svg b/qt/res/modern/pref_code.svg
+new file mode 100644
+index 0000000000..4264597bd8
+--- /dev/null
++++ b/qt/res/modern/pref_code.svg
+@@ -0,0 +1 @@
++<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="48" height="48"><path d='M8 7l-5 5 5 5M16 7l5 5-5 5M13.8 4.5l-3.6 15' fill='none' stroke='#3C4043' stroke-width='1.9' stroke-linecap='round' stroke-linejoin='round'/></svg>
+diff --git a/qt/res/modern/pref_font.svg b/qt/res/modern/pref_font.svg
+new file mode 100644
+index 0000000000..98ac28d494
+--- /dev/null
++++ b/qt/res/modern/pref_font.svg
+@@ -0,0 +1 @@
++<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="48" height="48"><path d='M3 6h11M8.5 6v13M14.5 11.5h7M18 11.5V19' fill='none' stroke='#3C4043' stroke-width='1.9' stroke-linecap='round' stroke-linejoin='round'/></svg>
+diff --git a/qt/res/modern/pref_language.svg b/qt/res/modern/pref_language.svg
+new file mode 100644
+index 0000000000..2a0d62a513
+--- /dev/null
++++ b/qt/res/modern/pref_language.svg
+@@ -0,0 +1 @@
++<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="48" height="48"><path d='M4 5.5h9M8.5 3.5v2M6 5.5c.6 3.4 2.8 6 5.6 7.4M11 5.5c-.6 3.6-3 6.6-6.5 8.2M12.5 20.5l4-9.5 4 9.5M13.8 17.5h5.4' fill='none' stroke='#3C4043' stroke-width='1.9' stroke-linecap='round' stroke-linejoin='round'/></svg>
+diff --git a/qt/res/modern/pref_night.svg b/qt/res/modern/pref_night.svg
+new file mode 100644
+index 0000000000..b675217deb
+--- /dev/null
++++ b/qt/res/modern/pref_night.svg
+@@ -0,0 +1 @@
++<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="48" height="48"><path d='M20 14.6A8.2 8.2 0 1 1 9.4 4a6.6 6.6 0 0 0 10.6 10.6z' fill='none' stroke='#3C4043' stroke-width='1.9' stroke-linecap='round' stroke-linejoin='round'/></svg>
+diff --git a/qt/res/modern/pref_opacity.svg b/qt/res/modern/pref_opacity.svg
+new file mode 100644
+index 0000000000..314f22b280
+--- /dev/null
++++ b/qt/res/modern/pref_opacity.svg
+@@ -0,0 +1 @@
++<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="48" height="48"><circle cx='12' cy='12' r='8.5' fill='none' stroke='#3C4043' stroke-width='1.9' stroke-linecap='round' stroke-linejoin='round'/><path d='M12 3.5a8.5 8.5 0 0 1 0 17z' fill='#3C4043'/></svg>
+diff --git a/qt/res/modern/pref_palette.svg b/qt/res/modern/pref_palette.svg
+new file mode 100644
+index 0000000000..058037df92
+--- /dev/null
++++ b/qt/res/modern/pref_palette.svg
+@@ -0,0 +1 @@
++<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="48" height="48"><path d='M12 3.5a8.5 8.5 0 0 0 0 17c1.2 0 1.8-.8 1.8-1.7 0-1.3-1.2-1.6-1.2-2.8 0-1 .8-1.7 1.8-1.7h2.2a3.9 3.9 0 0 0 3.9-3.9c0-3.8-3.8-6.9-8.5-6.9z' fill='none' stroke='#3C4043' stroke-width='1.9' stroke-linecap='round' stroke-linejoin='round'/><circle cx='7.8' cy='11' r='1.2' fill='#3C4043'/><circle cx='10.5' cy='7.3' r='1.2' fill='#3C4043'/><circle cx='15' cy='7.6' r='1.2' fill='#3C4043'/></svg>
+diff --git a/qt/res/modern/pref_satellite.svg b/qt/res/modern/pref_satellite.svg
+new file mode 100644
+index 0000000000..55f56b2d2b
+--- /dev/null
++++ b/qt/res/modern/pref_satellite.svg
+@@ -0,0 +1 @@
++<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="48" height="48"><path d='M11.3 6.9l5.8 5.8-3.4 3.4-5.8-5.8zM6.6 2.8l3.4 3.4-2.6 2.6L4 5.4zM17.8 14l3.4 3.4-2.6 2.6-3.4-3.4zM3.5 15.5a5 5 0 0 0 5 5M3.5 19a1.5 1.5 0 0 0 1.5 1.5' fill='none' stroke='#3C4043' stroke-width='1.9' stroke-linecap='round' stroke-linejoin='round'/></svg>
+diff --git a/qt/res/modern/pref_server.svg b/qt/res/modern/pref_server.svg
+new file mode 100644
+index 0000000000..1bfe8ecf30
+--- /dev/null
++++ b/qt/res/modern/pref_server.svg
+@@ -0,0 +1 @@
++<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="48" height="48"><rect x='3.5' y='4' width='17' height='6.5' rx='2' fill='none' stroke='#3C4043' stroke-width='1.9'/><rect x='3.5' y='13.5' width='17' height='6.5' rx='2' fill='none' stroke='#3C4043' stroke-width='1.9'/><circle cx='7.5' cy='7.25' r='1.3' fill='#3C4043'/><circle cx='7.5' cy='16.75' r='1.3' fill='#3C4043'/></svg>
+diff --git a/qt/res/modern/pref_storage.svg b/qt/res/modern/pref_storage.svg
+new file mode 100644
+index 0000000000..b527239b3c
+--- /dev/null
++++ b/qt/res/modern/pref_storage.svg
+@@ -0,0 +1 @@
++<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="48" height="48"><ellipse cx='12' cy='5.8' rx='7.5' ry='2.8' fill='none' stroke='#3C4043' stroke-width='1.9' stroke-linecap='round' stroke-linejoin='round'/><path d='M4.5 5.8v12.4c0 1.5 3.4 2.8 7.5 2.8s7.5-1.3 7.5-2.8V5.8M4.5 12c0 1.5 3.4 2.8 7.5 2.8s7.5-1.3 7.5-2.8' fill='none' stroke='#3C4043' stroke-width='1.9' stroke-linecap='round' stroke-linejoin='round'/></svg>
+diff --git a/qt/res/modern/pref_translit.svg b/qt/res/modern/pref_translit.svg
+new file mode 100644
+index 0000000000..8fceb86c83
+--- /dev/null
++++ b/qt/res/modern/pref_translit.svg
+@@ -0,0 +1 @@
++<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="48" height="48"><path d='M3.5 19L8.5 5l5 14M5.4 14h6.2' fill='none' stroke='#3C4043' stroke-width='1.9' stroke-linecap='round' stroke-linejoin='round'/><circle cx='17.6' cy='15.6' r='3.1' fill='none' stroke='#3C4043' stroke-width='1.9' stroke-linecap='round' stroke-linejoin='round'/><path d='M20.7 12.2V19' fill='none' stroke='#3C4043' stroke-width='1.9' stroke-linecap='round' stroke-linejoin='round'/></svg>
+diff --git a/qt/res/modern/pref_units.svg b/qt/res/modern/pref_units.svg
+new file mode 100644
+index 0000000000..7b8da4e49d
+--- /dev/null
++++ b/qt/res/modern/pref_units.svg
+@@ -0,0 +1 @@
++<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="48" height="48"><rect x='2.5' y='7.5' width='19' height='9' rx='1.8' fill='none' stroke='#3C4043' stroke-width='1.9' stroke-linecap='round' stroke-linejoin='round'/><path d='M6.5 7.5v3M10 7.5v4.5M13.5 7.5v3M17 7.5v4.5' fill='none' stroke='#3C4043' stroke-width='1.9' stroke-linecap='round' stroke-linejoin='round'/></svg>
 diff --git a/qt/res/modern/route_off.svg b/qt/res/modern/route_off.svg
 new file mode 100644
 index 0000000000..68de406b2b
@@ -3448,6 +5575,13 @@ index 0000000000..68de406b2b
 +++ b/qt/res/modern/route_off.svg
 @@ -0,0 +1 @@
 +<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="48" height="48"><circle cx='12' cy='12' r='9' fill='#E8F0FE'/><path d='m8.5 7.1 3.5 3.5 3.5-3.5 1.4 1.4-3.5 3.5 3.5 3.5-1.4 1.4-3.5-3.5-3.5 3.5-1.4-1.4 3.5-3.5-3.5-3.5z' fill='#1A73E8'/></svg>
+diff --git a/qt/res/modern/route_start.svg b/qt/res/modern/route_start.svg
+new file mode 100644
+index 0000000000..621d76aea0
+--- /dev/null
++++ b/qt/res/modern/route_start.svg
+@@ -0,0 +1 @@
++<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' width='48' height='48'><circle cx='12' cy='12' r='8' fill='#FFFFFF' stroke='#188038' stroke-width='2.5'/><circle cx='12' cy='12' r='3.5' fill='#188038'/></svg>
 diff --git a/qt/res/modern/search.svg b/qt/res/modern/search.svg
 new file mode 100644
 index 0000000000..0320231ae7
@@ -3462,6 +5596,13 @@ index 0000000000..bf01cc1053
 +++ b/qt/res/modern/settings.svg
 @@ -0,0 +1 @@
 +<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="48" height="48"><circle cx='12' cy='12' r='3' fill='none' stroke='#3C4043' stroke-width='2'/><path d='M12 2.5v3M12 18.5v3M2.5 12h3M18.5 12h3M5.3 5.3l2.1 2.1M16.6 16.6l2.1 2.1M5.3 18.7l2.1-2.1M16.6 7.4l2.1-2.1' stroke='#3C4043' stroke-width='2' stroke-linecap='round'/></svg>
+diff --git a/qt/res/modern/share.svg b/qt/res/modern/share.svg
+new file mode 100644
+index 0000000000..e32f95e71c
+--- /dev/null
++++ b/qt/res/modern/share.svg
+@@ -0,0 +1 @@
++<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' width='48' height='48'><circle cx='18' cy='5.5' r='2.6' fill='none' stroke='#1A73E8' stroke-width='2'/><circle cx='6' cy='12' r='2.6' fill='none' stroke='#1A73E8' stroke-width='2'/><circle cx='18' cy='18.5' r='2.6' fill='none' stroke='#1A73E8' stroke-width='2'/><path d='M8.3 10.8l7.4-4M8.3 13.2l7.4 4' stroke='#1A73E8' stroke-width='2'/></svg>
 diff --git a/qt/res/modern/star.svg b/qt/res/modern/star.svg
 new file mode 100644
 index 0000000000..d1924a13fe
@@ -3469,12 +5610,179 @@ index 0000000000..d1924a13fe
 +++ b/qt/res/modern/star.svg
 @@ -0,0 +1 @@
 +<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="48" height="48"><path d='M12 3.2l2.6 5.5 6 .7-4.4 4.1 1.2 6-5.4-3-5.4 3 1.2-6L3.4 9.4l6-.7z' fill='none' stroke='#1A73E8' stroke-width='2' stroke-linejoin='round'/></svg>
+diff --git a/qt/res/modern/star_filled.svg b/qt/res/modern/star_filled.svg
+new file mode 100644
+index 0000000000..2d2aadfc65
+--- /dev/null
++++ b/qt/res/modern/star_filled.svg
+@@ -0,0 +1 @@
++<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' width='48' height='48'><path d='M12 3.2l2.6 5.5 6 .7-4.4 4.1 1.2 6-5.4-3-5.4 3 1.2-6L3.4 9.4l6-.7z' fill='#1A73E8' stroke='#1A73E8' stroke-width='2' stroke-linejoin='round'/></svg>
+diff --git a/qt/res/modern/theme-dark.qss b/qt/res/modern/theme-dark.qss
+new file mode 100644
+index 0000000000..93f055bd73
+--- /dev/null
++++ b/qt/res/modern/theme-dark.qss
+@@ -0,0 +1,154 @@
++/* Organic Maps desktop: dark, Google-like theme. Mirrors every selector of theme.qss.
++   Surfaces #202124 / #292A2D / #303134, text #E8EAED / #9AA0A6, accent #8AB4F8. */
++* { font-size: 10pt; }
++QMainWindow, QDialog { background: #202124; color: #E8EAED; }
++QToolTip { background: #E8EAED; color: #202124; border: none; border-radius: 4px; padding: 4px 8px; }
++
++/* Floating cards over the map */
++QFrame#searchCard {
++  background: #292A2D;
++  border: 1px solid rgba(255, 255, 255, 0.12);
++  border-radius: 24px;
++}
++QFrame#searchCard[expanded="true"] { border-radius: 16px; }
++QFrame#searchCard QLineEdit {
++  border: none; background: transparent; padding: 6px 4px; font-size: 11pt; color: #E8EAED;
++}
++QFrame#searchCard QTableWidget {
++  border: none; border-top: 1px solid rgba(255, 255, 255, 0.10); background: #292A2D; alternate-background-color: #292A2D;
++  selection-background-color: rgba(138, 180, 248, 0.18); selection-color: #E8EAED; outline: 0; color: #E8EAED;
++}
++QFrame#searchCard QTableWidget::item { padding: 6px 4px; border: none; }
++QFrame#searchCard QPushButton { border: none; background: transparent; border-radius: 16px; }
++QFrame#searchCard QPushButton:hover { background: #3C4043; }
++QLabel#searchIcon { background: transparent; }
++
++QToolButton#mapFab {
++  background: #303134; border: 1px solid rgba(255, 255, 255, 0.12); border-radius: 22px;
++  min-width: 42px; min-height: 42px; max-width: 42px; max-height: 42px; padding: 0;
++}
++QToolButton#mapFab:hover { background: #3C4043; }
++QToolButton#mapFab:pressed { background: #45484D; }
++QToolButton#mapFab::menu-indicator { image: none; width: 0; }
++QToolButton#mapFab[role="zoomIn"] {
++  border-bottom-left-radius: 0; border-bottom-right-radius: 0; border-bottom: none;
++}
++QToolButton#mapFab[role="zoomOut"] { border-top-left-radius: 0; border-top-right-radius: 0; }
++
++QFrame#statusCard {
++  background: #292A2D; border: 1px solid rgba(255, 255, 255, 0.12); border-radius: 20px;
++}
++QFrame#statusCard QLabel { color: #E8EAED; background: transparent; padding: 0 6px; }
++
++QPushButton#primary, QDialogButtonBox QPushButton:default {
++  background: #8AB4F8; color: #202124; border: none; border-radius: 18px; padding: 8px 20px; font-weight: 600;
++}
++QPushButton#primary:hover, QDialogButtonBox QPushButton:default:hover { background: #AECBFA; }
++QPushButton#chip {
++  background: #303134; color: #8AB4F8; border: 1px solid rgba(255, 255, 255, 0.12); border-radius: 16px; padding: 6px 14px; font-weight: 600;
++}
++QPushButton#chip:hover { background: #3C4043; }
++
++QPushButton {
++  background: #303134; color: #8AB4F8; border: 1px solid rgba(255, 255, 255, 0.12); border-radius: 18px; padding: 7px 18px;
++}
++QPushButton:hover { background: #3C4043; }
++QPushButton:disabled { color: #5F6368; }
++
++QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox {
++  border: 1px solid rgba(255, 255, 255, 0.16); border-radius: 8px; padding: 5px 8px; background: #303134; color: #E8EAED;
++  selection-background-color: rgba(138, 180, 248, 0.35); selection-color: #FFFFFF;
++}
++QLineEdit:focus, QComboBox:focus { border: 2px solid #8AB4F8; padding: 4px 7px; }
++QLineEdit:disabled, QComboBox:disabled, QSpinBox:disabled, QDoubleSpinBox:disabled { color: #5F6368; background: #26272A; }
++QComboBox QAbstractItemView {
++  background: #303134; color: #E8EAED; border: 1px solid rgba(255, 255, 255, 0.12);
++  selection-background-color: rgba(138, 180, 248, 0.24); selection-color: #E8EAED; outline: 0;
++}
++
++QMenu {
++  background: #303134; border: 1px solid rgba(255, 255, 255, 0.12); border-radius: 10px; padding: 6px 0;
++}
++QMenu::item { padding: 8px 28px 8px 16px; color: #E8EAED; }
++QMenu::item:selected { background: #3C4043; }
++QMenu::item:disabled { color: #5F6368; }
++QMenu::separator { height: 1px; background: rgba(255, 255, 255, 0.10); margin: 6px 0; }
++QMenu::icon { padding-left: 10px; }
++
++QDockWidget { titlebar-close-icon: url(:/modern/close.svg); color: #E8EAED; }
++QDockWidget::title { background: #292A2D; padding: 10px 12px; font-weight: 600; }
++
++QTreeView, QTableView, QListView {
++  border: 1px solid rgba(255, 255, 255, 0.12); border-radius: 8px; background: #292A2D; color: #E8EAED;
++  selection-background-color: rgba(138, 180, 248, 0.24); selection-color: #E8EAED; alternate-background-color: #2D2E31;
++}
++QHeaderView::section { background: #303134; border: none; border-bottom: 1px solid rgba(255, 255, 255, 0.12); padding: 6px; color: #9AA0A6; }
++QProgressBar { border: none; background: #3C4043; border-radius: 3px; height: 6px; text-align: center; max-height: 6px; }
++QProgressBar::chunk { background: #8AB4F8; border-radius: 3px; }
++QScrollBar:vertical { background: transparent; width: 10px; margin: 2px; }
++QScrollBar::handle:vertical { background: #5F6368; border-radius: 4px; min-height: 24px; }
++QScrollBar:horizontal { background: transparent; height: 10px; margin: 2px; }
++QScrollBar::handle:horizontal { background: #5F6368; border-radius: 4px; min-width: 24px; }
++QScrollBar::add-line, QScrollBar::sub-line { height: 0; width: 0; }
++QScrollBar::add-page, QScrollBar::sub-page { background: transparent; }
++QGroupBox { border: 1px solid rgba(255, 255, 255, 0.12); border-radius: 8px; margin-top: 14px; padding: 10px; color: #E8EAED; }
++QGroupBox::title { subcontrol-origin: margin; left: 10px; padding: 0 4px; color: #9AA0A6; }
++QTextBrowser, QTextEdit, QPlainTextEdit { background: #292A2D; color: #E8EAED; border: 1px solid rgba(255, 255, 255, 0.12); }
++
++/* Place page */
++QLabel#ppTitle { font-size: 17pt; font-weight: 600; color: #E8EAED; padding-top: 4px; }
++QLabel#ppSubtitle { color: #9AA0A6; }
++QFrame#ppDivider { color: rgba(255, 255, 255, 0.12); background: rgba(255, 255, 255, 0.12); max-height: 1px; border: none; }
++QToolBar#placeActions { border: none; background: transparent; spacing: 4px; padding: 4px 0; }
++QToolBar#placeActions QToolButton {
++  color: #8AB4F8; border: 1px solid rgba(255, 255, 255, 0.12); border-radius: 12px; padding: 5px 4px; min-width: 56px; background: #303134; font-size: 9pt;
++}
++QToolBar#placeActions QToolButton:hover { background: #3C4043; }
++QToolBar#placeActions QToolButton::menu-indicator { image: none; width: 0; }
++
++/* Search results: one card row per result */
++QFrame#searchCard QTableWidget::item:hover { background: #3C4043; }
++
++/* Round 2: side column cards, route card, toast, gradients */
++QFrame#searchCard, QFrame#routeCard, QFrame#placeCard {
++  background: #292A2D; border: 1px solid rgba(255, 255, 255, 0.12);
++}
++QFrame#routeCard, QFrame#placeCard { border-radius: 16px; }
++QFrame#routeCard {
++  background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #24324A, stop:0.45 #292A2D, stop:1 #292A2D);
++}
++QFrame#routeCard[error="true"] {
++  background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #3C2826, stop:0.5 #292A2D, stop:1 #292A2D);
++}
++QLabel#routeTime { font-size: 17pt; font-weight: 600; color: #81C995; background: transparent; }
++QFrame#routeCard[error="true"] QLabel#routeTime { color: #F28B82; }
++QLabel#routeDetails { color: #9AA0A6; background: transparent; }
++QPushButton#modeChip {
++  background: #303134; border: 1px solid rgba(255, 255, 255, 0.12); border-radius: 16px; min-width: 44px; min-height: 30px; padding: 0 6px;
++}
++QPushButton#modeChip:hover { background: #3C4043; }
++QPushButton#modeChip:checked { background: rgba(138, 180, 248, 0.22); border: 1px solid #8AB4F8; }
++QToolButton#cardClose { border: none; background: transparent; border-radius: 15px; min-width: 30px; min-height: 30px; }
++QToolButton#cardClose:hover { background: #3C4043; }
++QLabel#toast {
++  background: #E8EAED; color: #202124; border-radius: 18px; padding: 9px 20px; font-size: 10pt;
++}
++QPushButton#primary {
++  background: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 #8AB4F8, stop:1 #7BA7F5);
++  color: #202124; border: none; border-radius: 18px; padding: 8px 20px; min-height: 20px; font-weight: 600;
++}
++QPushButton#primary:hover { background: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 #A3C4FA, stop:1 #8AB4F8); }
++QPushButton#primary:pressed { background: #AECBFA; }
++QFrame#statusCard {
++  background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #292A2D, stop:1 #26303F);
++  border-radius: 24px;
++}
++QFrame#placeCard QScrollArea, QFrame#placeCard QScrollArea > QWidget > QWidget { background: transparent; }
++QSpinBox, QDoubleSpinBox, QLineEdit, QComboBox { min-height: 22px; }
++
++QFrame#searchCard QTableWidget::item:selected { background: #394457; border-left: 3px solid #8AB4F8; }
++QFrame#routeCard[state="ok"] QLabel#routeTime { color: #81C995; }
++QFrame#routeCard[state="error"] QLabel#routeTime { color: #F28B82; }
++QFrame#routeCard[state="neutral"] QLabel#routeTime { color: #E8EAED; }
++QFrame#routeCard[state="error"] { background: #2D2222; }
++QLabel#statusReason { color: #F28B82; }
 diff --git a/qt/res/modern/theme.qss b/qt/res/modern/theme.qss
 new file mode 100644
-index 0000000000..432a968f17
+index 0000000000..6c4d97838e
 --- /dev/null
 +++ b/qt/res/modern/theme.qss
-@@ -0,0 +1,135 @@
+@@ -0,0 +1,143 @@
 +/* Organic Maps desktop: light, Google-like theme. */
 +* { font-size: 10pt; }
 +QMainWindow, QDialog { background: #FFFFFF; }
@@ -3585,8 +5893,7 @@ index 0000000000..432a968f17
 +QFrame#routeCard[error="true"] {
 +  background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #FFF4F2, stop:0.5 #FFFFFF, stop:1 #FFFFFF);
 +}
-+QLabel#routeTime { font-size: 17pt; font-weight: 600; color: #188038; background: transparent; }
-+QFrame#routeCard[error="true"] QLabel#routeTime { color: #C5221F; }
++QLabel#routeTime { font-size: 17pt; font-weight: 600; color: #202124; background: transparent; }
 +QLabel#routeDetails { color: #5F6368; background: transparent; }
 +QPushButton#modeChip {
 +  background: #FFFFFF; border: 1px solid #DADCE0; border-radius: 16px; min-width: 44px; min-height: 30px; padding: 0 6px;
@@ -3610,6 +5917,15 @@ index 0000000000..432a968f17
 +}
 +QFrame#placeCard QScrollArea, QFrame#placeCard QScrollArea > QWidget > QWidget { background: transparent; }
 +QSpinBox, QDoubleSpinBox, QLineEdit, QComboBox { min-height: 22px; }
++
++QFrame#searchCard QTableWidget::item:selected { background: #E8F0FE; border-left: 3px solid #1A73E8; }
++QFrame#routeCard[state="ok"] QLabel#routeTime { color: #188038; }
++QFrame#routeCard[state="error"] QLabel#routeTime { color: #C5221F; }
++QFrame#routeCard[state="neutral"] QLabel#routeTime { color: #202124; }
++QFrame#routeCard[state="error"] {
++  background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #FFF4F2, stop:0.5 #FFFFFF, stop:1 #FFFFFF);
++}
++QLabel#statusReason { color: #C5221F; }
 diff --git a/qt/res/modern/walk.svg b/qt/res/modern/walk.svg
 new file mode 100644
 index 0000000000..298a59920c
@@ -3618,10 +5934,10 @@ index 0000000000..298a59920c
 @@ -0,0 +1 @@
 +<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="48" height="48"><circle cx='13' cy='4.5' r='2' fill='#3C4043'/><path d='M11 8.5l3 1 1.5 3.5 3 1M12 9l-2.5 4 3 3-1 5M9.5 13l-2.5 1.5' fill='none' stroke='#3C4043' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'/></svg>
 diff --git a/qt/res/resources.qrc b/qt/res/resources.qrc
-index fcba6ad092..9448363eb8 100644
+index fcba6ad092..c3952d874b 100644
 --- a/qt/res/resources.qrc
 +++ b/qt/res/resources.qrc
-@@ -40,4 +40,42 @@
+@@ -40,4 +40,66 @@
          <file>busy.png</file>
          <file>x.png</file>
      </qresource>
@@ -3639,6 +5955,9 @@ index fcba6ad092..9448363eb8 100644
 +        <file>modern/directions.svg</file>
 +        <file>modern/bookmark.svg</file>
 +        <file>modern/route_off.svg</file>
++        <file>modern/star_filled.svg</file>
++        <file>modern/share.svg</file>
++        <file>modern/route_start.svg</file>
 +        <file>modern/car.svg</file>
 +        <file>modern/walk.svg</file>
 +        <file>modern/bike.svg</file>
@@ -3662,10 +5981,31 @@ index fcba6ad092..9448363eb8 100644
 +        <file>modern/dlg_privacy.svg</file>
 +        <file>modern/dlg_retry.svg</file>
 +        <file>modern/dlg_update.svg</file>
++        <file>modern/theme-dark.qss</file>
++        <file>modern/dialogs-dark.qss</file>
++        <file>modern/about_copy.svg</file>
++        <file>modern/about_heart.svg</file>
++        <file>modern/about_license.svg</file>
++        <file>modern/about_shield.svg</file>
++        <file>modern/pref_advanced.svg</file>
++        <file>modern/pref_chevron.svg</file>
++        <file>modern/pref_chevron_dark.svg</file>
++        <file>modern/pref_chevron_light.svg</file>
++        <file>modern/pref_code.svg</file>
++        <file>modern/pref_font.svg</file>
++        <file>modern/pref_language.svg</file>
++        <file>modern/pref_night.svg</file>
++        <file>modern/pref_opacity.svg</file>
++        <file>modern/pref_palette.svg</file>
++        <file>modern/pref_satellite.svg</file>
++        <file>modern/pref_server.svg</file>
++        <file>modern/pref_storage.svg</file>
++        <file>modern/pref_translit.svg</file>
++        <file>modern/pref_units.svg</file>
 +    </qresource>
  </RCC>
 diff --git a/qt/search_panel.cpp b/qt/search_panel.cpp
-index 50843d6708..f3dda9aed3 100644
+index 50843d6708..cb76ea5895 100644
 --- a/qt/search_panel.cpp
 +++ b/qt/search_panel.cpp
 @@ -1,6 +1,7 @@
@@ -3699,7 +6039,7 @@ index 50843d6708..f3dda9aed3 100644
    , m_clearIcon(":/ui/x.png")
    , m_busyIcon(":/ui/busy.png")
    , m_mode(search::Mode::Everywhere)
-@@ -74,16 +80,184 @@ SearchPanel::SearchPanel(DrawWidget * drawWidget, QWidget * parent)
+@@ -74,16 +80,195 @@ SearchPanel::SearchPanel(DrawWidget * drawWidget, QWidget * parent)
    connect(m_isCategory, &QCheckBox::toggled, this, &SearchPanel::RunSearch);
  
    QHBoxLayout * requestLayout = new QHBoxLayout();
@@ -3731,13 +6071,23 @@ index 50843d6708..f3dda9aed3 100644
 +    m_pTable->setColumnHidden(0, true);
 +    m_pTable->setColumnHidden(2, true);
 +    m_pTable->horizontalHeader()->setSectionResizeMode(1, QHeaderView::Stretch);
-+    m_pTable->horizontalHeader()->setSectionResizeMode(3, QHeaderView::ResizeToContents);
++    // The distance goes into the subtitle line, so the whole row is one hover/selection band.
++    m_pTable->setColumnHidden(3, true);
 +    m_pTable->verticalHeader()->setSectionResizeMode(QHeaderView::Fixed);
 +    m_pTable->verticalHeader()->setDefaultSectionSize(56);
 +    m_pTable->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
 +    m_pTable->setCursor(Qt::PointingHandCursor);
 +    m_pTable->setVisible(false);
 +    m_pTable->setFocusPolicy(Qt::NoFocus);
++
++    {
++      // The table never takes focus (the editor keeps it), so paint the selection with the active colors.
++      QPalette pal = m_pTable->palette();
++      pal.setColor(QPalette::Inactive, QPalette::Highlight, QColor(0xE8, 0xF0, 0xFE));
++      pal.setColor(QPalette::Active, QPalette::Highlight, QColor(0xE8, 0xF0, 0xFE));
++      pal.setColor(QPalette::Inactive, QPalette::HighlightedText, QColor(0x20, 0x21, 0x24));
++      m_pTable->setPalette(pal);
++    }
 +
 +    m_dropdownAnimation = new QVariantAnimation(this);
 +    m_dropdownAnimation->setDuration(170);
@@ -3821,7 +6171,8 @@ index 50843d6708..f3dda9aed3 100644
 +  row = row < 0 ? (delta > 0 ? 0 : rows - 1) : std::clamp(row + delta, 0, rows - 1);
 +  m_pTable->setCurrentCell(row, 1);
 +  m_pTable->selectRow(row);
-+  m_pTable->scrollToItem(m_pTable->item(row, 3) ? m_pTable->item(row, 3) : m_pTable->item(row, 2));
++  m_pTable->scrollTo(m_pTable->model()->index(row, 1));
++  m_pTable->viewport()->update();
 +}
 +
 +int SearchPanel::FirstPlaceRow() const
@@ -3887,7 +6238,7 @@ index 50843d6708..f3dda9aed3 100644
  namespace
  {
  QTableWidgetItem * CreateItem(std::string const & s)
-@@ -96,8 +270,10 @@ QTableWidgetItem * CreateItem(std::string const & s)
+@@ -96,8 +281,10 @@ QTableWidgetItem * CreateItem(std::string const & s)
  
  void SearchPanel::ClearTable()
  {
@@ -3898,7 +6249,7 @@ index 50843d6708..f3dda9aed3 100644
  }
  
  void SearchPanel::ClearResults()
-@@ -142,9 +318,9 @@ void SearchPanel::OnEverywhereSearchResults(uint64_t timestamp, search::Results
+@@ -142,9 +329,9 @@ void SearchPanel::OnEverywhereSearchResults(uint64_t timestamp, search::Results
      {
        std::pair<uint16_t, uint16_t> const & range = res.GetHighlightRange(r);
        strHigh.append(name.mid(pos, range.first - pos));
@@ -3910,7 +6261,7 @@ index 50843d6708..f3dda9aed3 100644
  
        pos = range.first + range.second;
      }
-@@ -152,7 +328,30 @@ void SearchPanel::OnEverywhereSearchResults(uint64_t timestamp, search::Results
+@@ -152,7 +339,36 @@ void SearchPanel::OnEverywhereSearchResults(uint64_t timestamp, search::Results
  
      int const rowCount = m_pTable->rowCount();
      m_pTable->insertRow(rowCount);
@@ -3927,14 +6278,20 @@ index 50843d6708..f3dda9aed3 100644
 +      }
 +      if (res.IsSuggest())
 +        subtitle = UiText("השלמת חיפוש", "Search suggestion");
++      else if (res.GetResultType() == search::Result::Type::Feature ||
++               res.GetResultType() == search::Result::Type::Postcode)
++      {
++        QString const distance = QString::fromStdString(m_pDrawWidget->GetDistance(res));
++        if (!distance.isEmpty())
++          subtitle = QChar(0x2066) + distance + QChar(0x2069) + QString::fromUtf8(" \u00B7 ") + subtitle;
++      }
 +      QString const nameColor = res.IsSuggest() ? "#5F6368" : "#202124";
 +      nameLabel->setText(QString("<div style=\"color:%3; font-size:10.5pt;\">%1</div>"
 +                                 "<div style=\"color:#5F6368; font-size:9pt;\">%2</div>")
 +                             .arg(strHigh, subtitle.toHtmlEscaped(), nameColor));
-+      // Each row reads in its own direction: an English name stays left-to-right inside the Hebrew UI.
-+      nameLabel->setLayoutDirection(name.isRightToLeft() || (name.isEmpty() && isRightToLeft()) ? Qt::RightToLeft
-+                                                                                              : Qt::LeftToRight);
-+      nameLabel->setAlignment((name.isRightToLeft() ? Qt::AlignRight : Qt::AlignLeft) | Qt::AlignVCenter);
++      // Every row lines up with the interface (right in Hebrew); a Latin name keeps its own letter order.
++      nameLabel->setAlignment(Qt::AlignLeading | Qt::AlignVCenter);
++      nameLabel->setTextFormat(Qt::RichText);
 +      nameLabel->setContentsMargins(14, 4, 6, 4);
 +      nameLabel->setAttribute(Qt::WA_TransparentForMouseEvents);
 +    }
@@ -3942,7 +6299,7 @@ index 50843d6708..f3dda9aed3 100644
      m_pTable->setItem(rowCount, 2, CreateItem(res.GetAddress()));
  
      bool showDistance = true;
-@@ -172,6 +371,13 @@ void SearchPanel::OnEverywhereSearchResults(uint64_t timestamp, search::Results
+@@ -172,6 +388,13 @@ void SearchPanel::OnEverywhereSearchResults(uint64_t timestamp, search::Results
    }
  
    GetFramework().FillSearchResultsMarks(true /* clear */, m_results);
@@ -3956,7 +6313,7 @@ index 50843d6708..f3dda9aed3 100644
  
    if (m_results.IsEndMarker())
      StopBusyIndicator();
-@@ -288,6 +494,18 @@ void SearchPanel::OnSearchTextChanged(QString const & str)
+@@ -288,6 +511,18 @@ void SearchPanel::OnSearchTextChanged(QString const & str)
  
  void SearchPanel::OnReturnPressed()
  {
@@ -3975,7 +6332,7 @@ index 50843d6708..f3dda9aed3 100644
    // The same as the search button on mobile: apply the search results viewport policy.
    GetFramework().UpdateViewport(m_results);
  }
-@@ -318,6 +536,8 @@ void SearchPanel::RunSearch()
+@@ -318,6 +553,8 @@ void SearchPanel::RunSearch()
  
  void SearchPanel::OnSearchPanelItemClicked(int row, int)
  {
@@ -3984,7 +6341,7 @@ index 50843d6708..f3dda9aed3 100644
    ASSERT_EQUAL(m_results.GetCount(), static_cast<size_t>(m_pTable->rowCount()), ());
  
    if (m_results[row].IsSuggest())
-@@ -330,6 +550,9 @@ void SearchPanel::OnSearchPanelItemClicked(int row, int)
+@@ -330,6 +567,9 @@ void SearchPanel::OnSearchPanelItemClicked(int row, int)
    {
      // Select the result without cancelling the search or clearing its marks.
      GetFramework().SelectSearchResult(m_results[row], true /* animation */);
@@ -4046,7 +6403,7 @@ index 9ea47c4fcb..9af968180a 100644
    void RunSearch();
    void ClearTable();
 diff --git a/qt/translations/he/organicmaps.ts b/qt/translations/he/organicmaps.ts
-index 58bce963bb..657aa59755 100644
+index 58bce963bb..12896bc9d1 100644
 --- a/qt/translations/he/organicmaps.ts
 +++ b/qt/translations/he/organicmaps.ts
 @@ -806,52 +806,52 @@
@@ -4180,7 +6537,7 @@ index 58bce963bb..657aa59755 100644
  </message>
  <message id="create_feature">
  <source>Create Feature</source>
-@@ -979,7 +979,7 @@
+@@ -979,19 +979,19 @@
  </message>
  <message id="developer_mode">
  <source>Developer Mode</source>
@@ -4189,7 +6546,8 @@ index 58bce963bb..657aa59755 100644
  </message>
  <message id="enable_auto_regeneration_geometry_index">
  <source>Automatically regenerate the geometry index</source>
-@@ -987,11 +987,11 @@
+-<translation>Automatically regenerate the geometry index</translation>
++<translation>יצירה מחדש אוטומטית של אינדקס הגאומטריה</translation>
  </message>
  <message id="search_everywhere">
  <source>Everywhere</source>
@@ -4440,6 +6798,15 @@ index 58bce963bb..657aa59755 100644
  </message>
  <message id="wired_internet">
  <extracomment>Internet access option for a wired connection in the OpenStreetMap editor.</extracomment>
+@@ -1256,7 +1256,7 @@
+ <message id="qt_license_notice">
+ <extracomment>About dialog: %@ placeholders are paths to license files. Preserve the Qt company name.</extracomment>
+ <source>Qt 6 (C) The Qt Company Ltd. and other contributors. License texts: %1 and %2.</source>
+-<translation>Qt 6 (C) The Qt Company Ltd. and other contributors. License texts: %1 and %2.</translation>
++<translation>Qt 6 (C) The Qt Company Ltd. ותורמים נוספים. נוסחי הרישיונות: %1 ו־%2.</translation>
+ </message>
+ </context>
+ </TS>
 diff --git a/qt/ui_text.hpp b/qt/ui_text.hpp
 new file mode 100644
 index 0000000000..74d5df07a7
@@ -4466,6 +6833,1021 @@ index 0000000000..74d5df07a7
 +{
 +  return QString::fromUtf8(IsHebrewUi() ? he : en);
 +}
++}  // namespace qt
+diff --git a/qt/ui_theme.cpp b/qt/ui_theme.cpp
+new file mode 100644
+index 0000000000..e8c8f95f88
+--- /dev/null
++++ b/qt/ui_theme.cpp
+@@ -0,0 +1,800 @@
++#include "qt/ui_theme.hpp"
++
++#include "qt/onboarding_dialog.hpp"
++
++#include "indexer/map_style.hpp"
++#include "map/framework.hpp"
++
++#include <QtCore/QCoreApplication>
++#include <QtCore/QEasingCurve>
++#include <QtCore/QEvent>
++#include <QtCore/QFile>
++#include <QtCore/QPropertyAnimation>
++#include <QtCore/QVariantAnimation>
++#include <QtGui/QEnterEvent>
++#include <QtGui/QFontMetrics>
++#include <QtGui/QKeyEvent>
++#include <QtGui/QLinearGradient>
++#include <QtGui/QMouseEvent>
++#include <QtGui/QPainter>
++#include <QtGui/QPainterPath>
++#include <QtGui/QPalette>
++#include <QtGui/QRadialGradient>
++#include <QtWidgets/QApplication>
++#include <QtWidgets/QWidget>
++
++#include <algorithm>
++#include <cmath>
++#include <utility>
++
++namespace qt
++{
++namespace
++{
++bool g_uiThemeDark = false;
++bool g_uiThemeApplied = false;
++
++QString ReadUiThemeResource(char const * path)
++{
++  QFile file(QString::fromLatin1(path));
++  if (!file.open(QIODevice::ReadOnly))
++    return {};
++  return QString::fromUtf8(file.readAll());
++}
++
++QString const & LightDialogSheet()
++{
++  static QString const sheet = ReadUiThemeResource(":/modern/dialogs.qss");
++  return sheet;
++}
++
++QString const & DarkDialogAdditions()
++{
++  static QString const sheet = ReadUiThemeResource(":/modern/dialogs-dark.qss");
++  return sheet;
++}
++
++UiColorSet MakeLightUiColors()
++{
++  UiColorSet c;
++  c.window = QColor(0xFFFFFF);
++  c.surface = QColor(0xFFFFFF);
++  c.surfaceRaised = QColor(0xF1F3F4);
++  c.surfaceSunken = QColor(0xF1F3F4);
++  c.text = QColor(0x202124);
++  c.textSecondary = QColor(0x5F6368);
++  c.textDisabled = QColor(0x9AA0A6);
++  c.accent = QColor(0x1A73E8);
++  c.accentText = QColor(0xFFFFFF);
++  c.accentSoft = QColor(0xE8F0FE);
++  c.border = QColor(0xDADCE0);
++  c.divider = QColor(0xE8EAED);
++  c.danger = QColor(0xD93025);
++  return c;
++}
++
++UiColorSet MakeDarkUiColors()
++{
++  UiColorSet c;
++  c.window = QColor(0x202124);
++  c.surface = QColor(0x292A2D);
++  c.surfaceRaised = QColor(0x303134);
++  c.surfaceSunken = QColor(0x1B1C1E);
++  c.text = QColor(0xE8EAED);
++  c.textSecondary = QColor(0x9AA0A6);
++  c.textDisabled = QColor(0x5F6368);
++  c.accent = QColor(0x8AB4F8);
++  c.accentText = QColor(0x202124);
++  c.accentSoft = QColor(0x8AB4F8);
++  c.accentSoft.setAlpha(46);
++  c.border = QColor(255, 255, 255, 31);  // rgba(255, 255, 255, 0.12)
++  c.divider = QColor(255, 255, 255, 20);
++  c.danger = QColor(0xF28B82);
++  return c;
++}
++
++QPalette MakeUiPalette(bool dark)
++{
++  QPalette palette;
++  if (!dark)
++  {
++    // The same values as the light palette main.cpp sets.
++    palette.setColor(QPalette::Window, QColor(0xFF, 0xFF, 0xFF));
++    palette.setColor(QPalette::WindowText, QColor(0x20, 0x21, 0x24));
++    palette.setColor(QPalette::Base, QColor(0xFF, 0xFF, 0xFF));
++    palette.setColor(QPalette::AlternateBase, QColor(0xF8, 0xF9, 0xFA));
++    palette.setColor(QPalette::Text, QColor(0x20, 0x21, 0x24));
++    palette.setColor(QPalette::Button, QColor(0xFF, 0xFF, 0xFF));
++    palette.setColor(QPalette::ButtonText, QColor(0x20, 0x21, 0x24));
++    palette.setColor(QPalette::Highlight, QColor(0x1A, 0x73, 0xE8));
++    palette.setColor(QPalette::HighlightedText, QColor(0xFF, 0xFF, 0xFF));
++    palette.setColor(QPalette::Link, QColor(0x1A, 0x73, 0xE8));
++    palette.setColor(QPalette::PlaceholderText, QColor(0x5F, 0x63, 0x68));
++    palette.setColor(QPalette::ToolTipBase, QColor(0x3C, 0x40, 0x43));
++    palette.setColor(QPalette::ToolTipText, QColor(0xFF, 0xFF, 0xFF));
++    QColor const disabled(0x9A, 0xA0, 0xA6);
++    palette.setColor(QPalette::Disabled, QPalette::WindowText, disabled);
++    palette.setColor(QPalette::Disabled, QPalette::Text, disabled);
++    palette.setColor(QPalette::Disabled, QPalette::ButtonText, disabled);
++    return palette;
++  }
++
++  palette.setColor(QPalette::Window, QColor(0x20, 0x21, 0x24));
++  palette.setColor(QPalette::WindowText, QColor(0xE8, 0xEA, 0xED));
++  palette.setColor(QPalette::Base, QColor(0x29, 0x2A, 0x2D));
++  palette.setColor(QPalette::AlternateBase, QColor(0x30, 0x31, 0x34));
++  palette.setColor(QPalette::Text, QColor(0xE8, 0xEA, 0xED));
++  palette.setColor(QPalette::Button, QColor(0x30, 0x31, 0x34));
++  palette.setColor(QPalette::ButtonText, QColor(0xE8, 0xEA, 0xED));
++  palette.setColor(QPalette::BrightText, QColor(0xFF, 0xFF, 0xFF));
++  palette.setColor(QPalette::Highlight, QColor(0x8A, 0xB4, 0xF8));
++  palette.setColor(QPalette::HighlightedText, QColor(0x20, 0x21, 0x24));
++  palette.setColor(QPalette::Link, QColor(0x8A, 0xB4, 0xF8));
++  palette.setColor(QPalette::LinkVisited, QColor(0xC5, 0x8A, 0xF9));
++  palette.setColor(QPalette::PlaceholderText, QColor(0x9A, 0xA0, 0xA6));
++  palette.setColor(QPalette::ToolTipBase, QColor(0xE8, 0xEA, 0xED));
++  palette.setColor(QPalette::ToolTipText, QColor(0x20, 0x21, 0x24));
++  palette.setColor(QPalette::Light, QColor(0x3C, 0x40, 0x43));
++  palette.setColor(QPalette::Midlight, QColor(0x35, 0x36, 0x3A));
++  palette.setColor(QPalette::Mid, QColor(0x2A, 0x2B, 0x2E));
++  palette.setColor(QPalette::Dark, QColor(0x17, 0x18, 0x1A));
++  palette.setColor(QPalette::Shadow, QColor(0x00, 0x00, 0x00));
++  QColor const disabled(0x5F, 0x63, 0x68);
++  palette.setColor(QPalette::Disabled, QPalette::WindowText, disabled);
++  palette.setColor(QPalette::Disabled, QPalette::Text, disabled);
++  palette.setColor(QPalette::Disabled, QPalette::ButtonText, disabled);
++  palette.setColor(QPalette::Disabled, QPalette::Base, QColor(0x24, 0x25, 0x28));
++  palette.setColor(QPalette::Disabled, QPalette::Button, QColor(0x2A, 0x2B, 0x2E));
++  return palette;
++}
++
++/// True when |sheet| is the dialogs sheet in either theme, i.e. the widget was styled by ApplyDialogStyle.
++bool IsModernDialogSheet(QString const & sheet)
++{
++  QString const & light = LightDialogSheet();
++  return !light.isEmpty() && sheet.startsWith(light) &&
++         (sheet.size() == light.size() || sheet.size() == light.size() + DarkDialogAdditions().size());
++}
++
++/// Dialogs whose list delegates still paint with fixed light colors: they stay light in the dark theme
++/// until their delegates read UiColors(). Remove a name here once its dialog paints with the theme.
++bool IsLightOnlyDialog(QWidget const * widget)
++{
++  QString const name = widget->objectName();
++  return name == QLatin1String("downloadManager") || name == QLatin1String("myPlaces");
++}
++
++void RestyleModernDialog(QWidget * widget)
++{
++  if (!IsModernDialogSheet(widget->styleSheet()))
++    return;
++  ApplyDialogTheme(widget);
++}
++
++/// Gives the dialogs styled with dialogs.qss the dark additions right before they appear.
++class UiThemeDialogFilter : public QObject
++{
++public:
++  using QObject::QObject;
++
++protected:
++  bool eventFilter(QObject * watched, QEvent * event) override
++  {
++    if (event->type() == QEvent::Show && watched->isWidgetType())
++    {
++      auto * widget = static_cast<QWidget *>(watched);
++      if (widget->isWindow())
++        RestyleModernDialog(widget);
++    }
++    return QObject::eventFilter(watched, event);
++  }
++};
++}  // namespace
++
++bool IsDarkUi()
++{
++  return g_uiThemeDark;
++}
++
++UiColorSet const & UiColors()
++{
++  static UiColorSet const light = MakeLightUiColors();
++  static UiColorSet const dark = MakeDarkUiColors();
++  return g_uiThemeDark ? dark : light;
++}
++
++QString CssColor(QColor const & color)
++{
++  if (color.alpha() == 255)
++    return color.name(QColor::HexRgb);
++  return QStringLiteral("rgba(%1, %2, %3, %4)")
++      .arg(color.red())
++      .arg(color.green())
++      .arg(color.blue())
++      .arg(color.alpha());
++}
++
++QString DialogStyleSheet()
++{
++  if (g_uiThemeDark)
++    return LightDialogSheet() + DarkDialogAdditions();
++  return LightDialogSheet();
++}
++
++void ApplyDialogTheme(QWidget * dialog)
++{
++  bool const lightOnly = IsLightOnlyDialog(dialog);
++  QString const wanted = lightOnly ? LightDialogSheet() : DialogStyleSheet();
++  if (dialog->styleSheet() != wanted)
++    dialog->setStyleSheet(wanted);
++
++  // A light-only dialog keeps the light palette, so its unstyled texts stay dark on its light surfaces.
++  bool const ownLightPalette = lightOnly && g_uiThemeDark;
++  if (ownLightPalette)
++  {
++    dialog->setPalette(MakeUiPalette(false));
++    dialog->setProperty("uiOwnPalette", true);
++  }
++  else if (dialog->property("uiOwnPalette").toBool())
++  {
++    dialog->setPalette(QPalette());
++    dialog->setProperty("uiOwnPalette", false);
++  }
++}
++
++UiThemeSignals & UiThemeEvents()
++{
++  // Parented to the application, so it is destroyed together with it.
++  static UiThemeSignals * events = new UiThemeSignals(QCoreApplication::instance());
++  return *events;
++}
++
++bool IsDarkMapStyle(Framework & framework)
++{
++  return MapStyleIsDark(framework.GetMapStyle());
++}
++
++void ApplyUiTheme(bool dark)
++{
++  auto * app = qobject_cast<QApplication *>(QCoreApplication::instance());
++  if (app == nullptr)
++    return;
++  if (g_uiThemeApplied && dark == g_uiThemeDark)
++    return;
++
++  bool const changed = g_uiThemeApplied && dark != g_uiThemeDark;
++  if (!g_uiThemeApplied)
++    app->installEventFilter(new UiThemeDialogFilter(app));
++  g_uiThemeApplied = true;
++  g_uiThemeDark = dark;
++
++  QApplication::setPalette(MakeUiPalette(dark));
++  QString const sheet = ReadUiThemeResource(dark ? ":/modern/theme-dark.qss" : ":/modern/theme.qss");
++  if (!sheet.isEmpty())
++    app->setStyleSheet(sheet);
++
++  for (QWidget * widget : QApplication::topLevelWidgets())
++    RestyleModernDialog(widget);
++
++  // Also on the first call: a dialog that is already open may still show the light theme.
++  if (changed || dark)
++    emit UiThemeEvents().themeChanged(dark);
++}
++
++namespace ui
++{
++namespace
++{
++QColor MixUiColors(QColor const & a, QColor const & b, qreal t)
++{
++  t = std::clamp(t, 0.0, 1.0);
++  return QColor::fromRgbF(static_cast<float>(a.redF() + (b.redF() - a.redF()) * t),
++                          static_cast<float>(a.greenF() + (b.greenF() - a.greenF()) * t),
++                          static_cast<float>(a.blueF() + (b.blueF() - a.blueF()) * t),
++                          static_cast<float>(a.alphaF() + (b.alphaF() - a.alphaF()) * t));
++}
++
++QColor WithAlpha(QColor color, int alpha)
++{
++  color.setAlpha(alpha);
++  return color;
++}
++
++/// The icon color of a hue in the current theme: lighter on dark surfaces.
++QColor ThemedHue(QColor const & hue)
++{
++  return IsDarkUi() ? MixUiColors(hue, QColor(Qt::white), 0.45) : hue;
++}
++}  // namespace
++
++// ToggleSwitch ----------------------------------------------------------------------------------------
++
++ToggleSwitch::ToggleSwitch(QWidget * parent) : QAbstractButton(parent)
++{
++  setCheckable(true);
++  setCursor(Qt::PointingHandCursor);
++  setFocusPolicy(Qt::TabFocus);
++  setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
++  m_anim = new QVariantAnimation(this);
++  m_anim->setDuration(180);
++  m_anim->setEasingCurve(QEasingCurve::OutCubic);
++  connect(m_anim, &QVariantAnimation::valueChanged, this, [this](QVariant const & v)
++  {
++    m_pos = v.toDouble();
++    update();
++  });
++  connect(this, &QAbstractButton::toggled, this, [this](bool checked) { AnimateTo(checked); });
++}
++
++QSize ToggleSwitch::sizeHint() const
++{
++  return {52, 32};
++}
++
++void ToggleSwitch::AnimateTo(bool checked)
++{
++  qreal const target = checked ? 1.0 : 0.0;
++  m_anim->stop();
++  if (!isVisible())
++  {
++    m_pos = target;
++    update();
++    return;
++  }
++  m_anim->setStartValue(m_pos);
++  m_anim->setEndValue(target);
++  m_anim->start();
++}
++
++bool ToggleSwitch::hitButton(QPoint const & pos) const
++{
++  return rect().contains(pos);
++}
++
++void ToggleSwitch::enterEvent(QEnterEvent * event)
++{
++  m_hover = true;
++  update();
++  QAbstractButton::enterEvent(event);
++}
++
++void ToggleSwitch::leaveEvent(QEvent * event)
++{
++  m_hover = false;
++  update();
++  QAbstractButton::leaveEvent(event);
++}
++
++void ToggleSwitch::paintEvent(QPaintEvent *)
++{
++  UiColorSet const & c = UiColors();
++  bool const dark = IsDarkUi();
++  QPainter p(this);
++  p.setRenderHint(QPainter::Antialiasing);
++  if (!isEnabled())
++    p.setOpacity(0.38);
++
++  QRectF const track(QPointF((width() - 44) / 2.0, (height() - 24) / 2.0), QSizeF(44, 24));
++  qreal const radius = track.height() / 2;
++
++  QColor const offTrack = dark ? QColor(0x3C4043) : QColor(0xE8EAED);
++  QColor const offOutline = dark ? QColor(0x9AA0A6) : QColor(0x80868B);
++  QColor const onKnob = dark ? QColor(0x0B3D91) : QColor(Qt::white);
++
++  if (hasFocus())
++  {
++    p.setPen(QPen(WithAlpha(c.accent, 150), 2));
++    p.setBrush(Qt::NoBrush);
++    p.drawRoundedRect(track.adjusted(-3, -3, 3, 3), radius + 3, radius + 3);
++  }
++
++  p.setBrush(MixUiColors(offTrack, c.accent, m_pos));
++  QColor outline = offOutline;
++  outline.setAlphaF(static_cast<float>(1.0 - m_pos));
++  p.setPen(m_pos < 0.999 ? QPen(outline, 1.6) : Qt::NoPen);
++  p.drawRoundedRect(track.adjusted(0.8, 0.8, -0.8, -0.8), radius - 0.8, radius - 0.8);
++
++  bool const rtl = layoutDirection() == Qt::RightToLeft;
++  qreal const from = track.left() + radius;
++  qreal const to = track.right() - radius;
++  qreal const t = rtl ? 1.0 - m_pos : m_pos;
++  QPointF const center(from + (to - from) * t, track.center().y());
++
++  if (m_hover && isEnabled())
++  {
++    p.setPen(Qt::NoPen);
++    p.setBrush(WithAlpha(m_pos > 0.5 ? c.accent : c.text, dark ? 40 : 22));
++    p.drawEllipse(center, 15.0, 15.0);
++  }
++
++  qreal const knob = 7.0 + 3.0 * m_pos;
++  p.setPen(Qt::NoPen);
++  if (!dark && m_pos > 0.01)
++  {
++    // A soft shadow under the white knob.
++    p.setBrush(QColor(0, 0, 0, static_cast<int>(28 * m_pos)));
++    p.drawEllipse(center + QPointF(0, 0.8), knob + 0.6, knob + 0.6);
++  }
++  p.setBrush(MixUiColors(offOutline, onKnob, m_pos));
++  p.drawEllipse(center, knob, knob);
++}
++
++// SegmentedControl ------------------------------------------------------------------------------------
++
++SegmentedControl::SegmentedControl(QStringList options, QWidget * parent)
++  : QWidget(parent)
++  , m_options(std::move(options))
++{
++  setCursor(Qt::PointingHandCursor);
++  setFocusPolicy(Qt::TabFocus);
++  setMouseTracking(true);
++  setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Fixed);
++  m_anim = new QVariantAnimation(this);
++  m_anim->setDuration(240);
++  m_anim->setEasingCurve(QEasingCurve::OutCubic);
++  connect(m_anim, &QVariantAnimation::valueChanged, this, [this](QVariant const & v)
++  {
++    m_indicator = v.toDouble();
++    update();
++  });
++}
++
++void SegmentedControl::SetCurrentIndex(int index, bool animate)
++{
++  if (index < 0 || index >= m_options.size())
++    return;
++  m_current = index;
++  m_anim->stop();
++  if (animate && isVisible())
++  {
++    m_anim->setStartValue(m_indicator);
++    m_anim->setEndValue(static_cast<qreal>(index));
++    m_anim->start();
++  }
++  else
++  {
++    m_indicator = index;
++    update();
++  }
++}
++
++QSize SegmentedControl::sizeHint() const
++{
++  QFont bold = font();
++  bold.setWeight(QFont::DemiBold);
++  QFontMetrics const fm(bold);
++  int segment = 0;
++  for (auto const & option : m_options)
++    segment = std::max(segment, fm.horizontalAdvance(option));
++  segment += 36;
++  return {static_cast<int>(m_options.size()) * segment + 8, std::max(36, fm.height() + 18)};
++}
++
++QSize SegmentedControl::minimumSizeHint() const
++{
++  QSize const hint = sizeHint();
++  return {static_cast<int>(m_options.size()) * 64 + 8, hint.height()};
++}
++
++QRectF SegmentedControl::SegmentRect(qreal index) const
++{
++  qreal const n = std::max<qsizetype>(1, m_options.size());
++  qreal const w = (width() - 8) / n;
++  qreal x = 4 + index * w;
++  if (layoutDirection() == Qt::RightToLeft)
++    x = width() - 4 - (index + 1) * w;
++  return {x, 4, w, height() - 8.0};
++}
++
++int SegmentedControl::IndexAt(QPoint const & pos) const
++{
++  for (int i = 0; i < m_options.size(); ++i)
++    if (SegmentRect(i).contains(pos))
++      return i;
++  return -1;
++}
++
++void SegmentedControl::Activate(int index)
++{
++  if (index < 0 || index >= m_options.size() || index == m_current)
++    return;
++  SetCurrentIndex(index, true);
++  if (onActivated)
++    onActivated(index);
++}
++
++void SegmentedControl::mousePressEvent(QMouseEvent * event)
++{
++  if (event->button() == Qt::LeftButton)
++    Activate(IndexAt(event->position().toPoint()));
++}
++
++void SegmentedControl::mouseMoveEvent(QMouseEvent * event)
++{
++  int const hover = IndexAt(event->position().toPoint());
++  if (hover != m_hover)
++  {
++    m_hover = hover;
++    update();
++  }
++}
++
++void SegmentedControl::leaveEvent(QEvent * event)
++{
++  m_hover = -1;
++  update();
++  QWidget::leaveEvent(event);
++}
++
++void SegmentedControl::keyPressEvent(QKeyEvent * event)
++{
++  bool const rtl = layoutDirection() == Qt::RightToLeft;
++  switch (event->key())
++  {
++  case Qt::Key_Left: Activate(m_current + (rtl ? 1 : -1)); return;
++  case Qt::Key_Right: Activate(m_current + (rtl ? -1 : 1)); return;
++  case Qt::Key_Home: Activate(0); return;
++  case Qt::Key_End: Activate(static_cast<int>(m_options.size()) - 1); return;
++  default: QWidget::keyPressEvent(event);
++  }
++}
++
++void SegmentedControl::paintEvent(QPaintEvent *)
++{
++  UiColorSet const & c = UiColors();
++  bool const dark = IsDarkUi();
++  QPainter p(this);
++  p.setRenderHint(QPainter::Antialiasing);
++  if (!isEnabled())
++    p.setOpacity(0.45);
++
++  QRectF const r = QRectF(rect()).adjusted(0.5, 0.5, -0.5, -0.5);
++  qreal const radius = r.height() / 2;
++  p.setPen(QPen(c.border, 1));
++  p.setBrush(dark ? QColor(0x202124) : QColor(0xF1F3F4));
++  p.drawRoundedRect(r, radius, radius);
++
++  // Hover tint on the other options.
++  if (m_hover >= 0 && m_hover != m_current && isEnabled())
++  {
++    QRectF const h = SegmentRect(m_hover);
++    p.setPen(Qt::NoPen);
++    p.setBrush(WithAlpha(c.text, dark ? 18 : 12));
++    p.drawRoundedRect(h, h.height() / 2, h.height() / 2);
++  }
++
++  // The sliding pill.
++  QRectF const pill = SegmentRect(m_indicator);
++  if (!dark)
++  {
++    p.setPen(Qt::NoPen);
++    p.setBrush(QColor(0, 0, 0, 22));
++    p.drawRoundedRect(pill.translated(0, 1), pill.height() / 2, pill.height() / 2);
++  }
++  p.setPen(dark ? QPen(WithAlpha(c.accent, 90), 1) : QPen(QColor(0xD2E3FC), 1));
++  p.setBrush(dark ? QColor(0x394457) : QColor(Qt::white));
++  p.drawRoundedRect(pill, pill.height() / 2, pill.height() / 2);
++  if (hasFocus())
++  {
++    p.setPen(QPen(WithAlpha(c.accent, 170), 2));
++    p.setBrush(Qt::NoBrush);
++    p.drawRoundedRect(pill.adjusted(-1, -1, 1, 1), pill.height() / 2 + 1, pill.height() / 2 + 1);
++  }
++
++  QFont normal = font();
++  QFont bold = font();
++  bold.setWeight(QFont::DemiBold);
++  QColor const selectedText = dark ? QColor(0xD2E3FC) : QColor(0x1967D2);
++  for (int i = 0; i < m_options.size(); ++i)
++  {
++    QRectF const seg = SegmentRect(i);
++    // Fade the text color with the distance of the pill.
++    qreal const closeness = std::clamp(1.0 - std::abs(m_indicator - i), 0.0, 1.0);
++    p.setFont(i == m_current ? bold : normal);
++    p.setPen(MixUiColors(c.textSecondary, selectedText, closeness));
++    QFontMetrics const fm(p.font());
++    QString const text = fm.elidedText(m_options[i], Qt::ElideRight, static_cast<int>(seg.width()) - 12);
++    p.drawText(seg, Qt::AlignCenter, text);
++  }
++}
++
++// IconBadge -------------------------------------------------------------------------------------------
++
++IconBadge::IconBadge(QString iconPath, QColor hue, int diameter, QWidget * parent)
++  : QWidget(parent)
++  , m_icon(std::move(iconPath))
++  , m_hue(std::move(hue))
++{
++  setFixedSize(diameter, diameter);
++  setAttribute(Qt::WA_TransparentForMouseEvents);
++}
++
++void IconBadge::SetHue(QColor const & hue)
++{
++  m_hue = hue;
++  update();
++}
++
++void IconBadge::paintEvent(QPaintEvent *)
++{
++  QPainter p(this);
++  p.setRenderHint(QPainter::Antialiasing);
++  if (!isEnabled())
++    p.setOpacity(0.45);
++  QColor const hue = ThemedHue(m_hue);
++  p.setPen(Qt::NoPen);
++  p.setBrush(WithAlpha(hue, IsDarkUi() ? 46 : 30));
++  p.drawEllipse(QRectF(rect()));
++  int const iconSize = static_cast<int>(std::lround(width() * 0.56));
++  QPixmap const icon = dialogs::TintedIcon(m_icon, hue, iconSize, devicePixelRatioF());
++  p.drawPixmap(QPointF((width() - iconSize) / 2.0, (height() - iconSize) / 2.0), icon);
++}
++
++// ExpandChevron ---------------------------------------------------------------------------------------
++
++ExpandChevron::ExpandChevron(QWidget * parent) : QWidget(parent)
++{
++  setFixedSize(28, 28);
++  setAttribute(Qt::WA_TransparentForMouseEvents);
++  m_anim = new QVariantAnimation(this);
++  m_anim->setDuration(220);
++  m_anim->setEasingCurve(QEasingCurve::OutCubic);
++  connect(m_anim, &QVariantAnimation::valueChanged, this, [this](QVariant const & v)
++  {
++    m_angle = v.toDouble();
++    update();
++  });
++}
++
++void ExpandChevron::SetExpanded(bool expanded, bool animate)
++{
++  qreal const target = expanded ? 180.0 : 0.0;
++  m_anim->stop();
++  if (!animate || !isVisible())
++  {
++    m_angle = target;
++    update();
++    return;
++  }
++  m_anim->setStartValue(m_angle);
++  m_anim->setEndValue(target);
++  m_anim->start();
++}
++
++void ExpandChevron::paintEvent(QPaintEvent *)
++{
++  QPainter p(this);
++  p.setRenderHint(QPainter::Antialiasing);
++  p.setRenderHint(QPainter::SmoothPixmapTransform);
++  p.setPen(Qt::NoPen);
++  p.setBrush(UiColors().surfaceRaised);
++  p.drawEllipse(QRectF(rect()));
++  p.translate(width() / 2.0, height() / 2.0);
++  p.rotate(m_angle);
++  int const size = 20;
++  p.drawPixmap(QPointF(-size / 2.0, -size / 2.0 + 0.5),
++               dialogs::TintedIcon(":/modern/pref_chevron.svg", UiColors().textSecondary, size, devicePixelRatioF()));
++}
++
++// GradientBanner --------------------------------------------------------------------------------------
++
++GradientBanner::GradientBanner(std::vector<QColor> stops, bool drift, QWidget * parent)
++  : QWidget(parent)
++  , m_stops(std::move(stops))
++{
++  setAttribute(Qt::WA_OpaquePaintEvent);
++  if (drift)
++  {
++    m_drift = new QVariantAnimation(this);
++    m_drift->setStartValue(0.0);
++    m_drift->setEndValue(6.283185307179586);
++    m_drift->setDuration(16000);
++    m_drift->setLoopCount(-1);
++    connect(m_drift, &QVariantAnimation::valueChanged, this, [this](QVariant const & v)
++    {
++      m_phase = v.toDouble();
++      update();
++    });
++  }
++}
++
++void GradientBanner::showEvent(QShowEvent * event)
++{
++  if (m_drift)
++    m_drift->start();
++  QWidget::showEvent(event);
++}
++
++void GradientBanner::hideEvent(QHideEvent * event)
++{
++  if (m_drift)
++    m_drift->stop();
++  QWidget::hideEvent(event);
++}
++
++void GradientBanner::paintEvent(QPaintEvent *)
++{
++  QPainter p(this);
++  p.setRenderHint(QPainter::Antialiasing);
++  QRectF const r = rect();
++  bool const rtl = layoutDirection() == Qt::RightToLeft;
++  bool const dark = IsDarkUi();
++
++  QLinearGradient g(rtl ? r.topRight() : r.topLeft(), rtl ? r.bottomLeft() : r.bottomRight());
++  for (size_t i = 0; i < m_stops.size(); ++i)
++  {
++    QColor color = m_stops[i];
++    if (dark)
++      color = MixUiColors(color, QColor(0x202124), 0.38);
++    g.setColorAt(m_stops.size() == 1 ? 0.0 : static_cast<qreal>(i) / (m_stops.size() - 1), color);
++  }
++  p.fillRect(r, g);
++
++  qreal const w = r.width();
++  qreal const h = r.height();
++  auto const x = [&](qreal fraction) { return rtl ? w * (1.0 - fraction) : w * fraction; };
++  auto const blob = [&](qreal cx, qreal cy, qreal radius, int alpha)
++  {
++    QRadialGradient rg(QPointF(cx, cy), radius);
++    rg.setColorAt(0.0, QColor(255, 255, 255, alpha));
++    rg.setColorAt(1.0, QColor(255, 255, 255, 0));
++    p.setPen(Qt::NoPen);
++    p.setBrush(rg);
++    p.drawEllipse(QPointF(cx, cy), radius, radius);
++  };
++  int const a = dark ? 22 : 40;
++  blob(x(0.12) + 16 * std::cos(m_phase), h * 0.15 + 9 * std::sin(m_phase), h * 0.95, a);
++  blob(x(0.82) + 20 * std::sin(m_phase), h * 0.95 + 10 * std::cos(m_phase), h * 0.85, a - 8);
++  blob(x(0.5) + 14 * std::cos(m_phase * 2), h * 0.0, h * 0.55, a - 14);
++
++  // A gentle "map" hint: thin contour lines in the trailing corner.
++  p.setBrush(Qt::NoBrush);
++  p.setPen(QPen(QColor(255, 255, 255, dark ? 22 : 34), 1.2));
++  for (int i = 0; i < 5; ++i)
++  {
++    qreal const rad = h * (0.35 + 0.2 * i);
++    p.drawEllipse(QPointF(x(0.94), h * 0.1), rad * 1.25, rad);
++  }
++}
++
++// AnimateExpand ---------------------------------------------------------------------------------------
++
++void AnimateExpand(QWidget * body, bool expand, int durationMs)
++{
++  if (auto * old = body->findChild<QPropertyAnimation *>(QStringLiteral("uiExpandAnim"), Qt::FindDirectChildrenOnly))
++  {
++    old->stop();
++    old->deleteLater();
++  }
++
++  int const start = body->isVisible() ? body->height() : 0;
++  int end = 0;
++  if (expand)
++  {
++    int const width = body->width() > 0 ? body->width()
++                                        : (body->parentWidget() ? body->parentWidget()->width() : body->sizeHint().width());
++    end = body->hasHeightForWidth() ? body->heightForWidth(width) : body->sizeHint().height();
++    end = std::max(end, body->minimumSizeHint().height());
++  }
++
++  body->setMaximumHeight(start);
++  body->setVisible(true);
++
++  auto * anim = new QPropertyAnimation(body, "maximumHeight", body);
++  anim->setObjectName(QStringLiteral("uiExpandAnim"));
++  anim->setDuration(durationMs);
++  anim->setEasingCurve(QEasingCurve::OutCubic);
++  anim->setStartValue(start);
++  anim->setEndValue(end);
++  QObject::connect(anim, &QPropertyAnimation::finished, body, [body, expand, anim]()
++  {
++    if (expand)
++      body->setMaximumHeight(QWIDGETSIZE_MAX);
++    else
++      body->setVisible(false);
++    anim->deleteLater();
++  });
++  anim->start();
++}
++}  // namespace ui
++}  // namespace qt
+diff --git a/qt/ui_theme.hpp b/qt/ui_theme.hpp
+new file mode 100644
+index 0000000000..c6c4540c47
+--- /dev/null
++++ b/qt/ui_theme.hpp
+@@ -0,0 +1,203 @@
++#pragma once
++
++#include <QtCore/QObject>
++#include <QtCore/QString>
++#include <QtCore/QStringList>
++#include <QtGui/QColor>
++#include <QtWidgets/QAbstractButton>
++#include <QtWidgets/QWidget>
++
++#include <functional>
++#include <vector>
++
++class QVariantAnimation;
++
++class Framework;
++
++namespace qt
++{
++/// Light / dark interface theme of the desktop app.
++///
++/// The map's night mode decides the theme: when the map style is dark, the whole interface turns dark
++/// too. Integration (main window / main.cpp):
++///  - At startup, once the framework exists and the night-mode setting has been applied to the map:
++///      qt::ApplyUiTheme(qt::IsDarkMapStyle(framework));
++///    (Before that, ApplyUiTheme(false) may replace the hand-written palette + theme.qss block.)
++///  - Whenever the map style may have changed (system color scheme changed, night mode toggled):
++///      qt::ApplyUiTheme(qt::IsDarkMapStyle(framework));
++///    The Settings dialog already does this itself when its night-mode choice changes.
++///  - Widgets that paint with their own colors can read UiColors() in paintEvent and connect to
++///    UiThemeEvents().themeChanged to repaint.
++///  - Dialogs styled with dialogs::ApplyDialogStyle() get the dark additions automatically when they are
++///    shown, and are restyled when the theme switches while they are open. For a flash-free first paint,
++///    the body of ApplyDialogStyle can become: qt::ApplyDialogTheme(dialog);
++
++/// Sets the application palette (Fusion) and the application stylesheet (:/modern/theme.qss or
++/// :/modern/theme-dark.qss), restyles the open dialogs that use dialogs.qss and emits themeChanged.
++/// Cheap when the theme does not change.
++void ApplyUiTheme(bool dark);
++
++/// True when the current map style is a night style.
++bool IsDarkMapStyle(Framework & framework);
++
++/// True after ApplyUiTheme(true), until ApplyUiTheme(false).
++bool IsDarkUi();
++
++/// The sheet for the modern dialogs: :/modern/dialogs.qss, plus :/modern/dialogs-dark.qss in the dark theme.
++QString DialogStyleSheet();
++
++/// Styles a modern dialog for the current theme: DialogStyleSheet(), except for the download manager and
++/// My places, which stay light (sheet and palette) until their delegates paint with UiColors().
++/// Call it after setObjectName(); dialogs::ApplyDialogStyle() can simply forward to it.
++void ApplyDialogTheme(QWidget * dialog);
++
++/// Design tokens of the current theme, for custom-painted widgets and per-dialog stylesheets.
++struct UiColorSet
++{
++  QColor window;         // Dialog background.
++  QColor surface;        // Cards.
++  QColor surfaceRaised;  // Inputs, hovered rows, chips.
++  QColor surfaceSunken;  // Tracks, segmented control background.
++  QColor text;
++  QColor textSecondary;
++  QColor textDisabled;
++  QColor accent;
++  QColor accentText;  // Text drawn on the accent color.
++  QColor accentSoft;  // Selected backgrounds.
++  QColor border;
++  QColor divider;
++  QColor danger;
++};
++
++UiColorSet const & UiColors();
++
++/// "#RRGGBB" or "rgba(r, g, b, a)" for use in a stylesheet.
++QString CssColor(QColor const & color);
++
++class UiThemeSignals : public QObject
++{
++  Q_OBJECT
++
++public:
++  using QObject::QObject;
++
++signals:
++  void themeChanged(bool dark);
++};
++
++/// Emits themeChanged after ApplyUiTheme switched the theme.
++UiThemeSignals & UiThemeEvents();
++
++/// Small themed building blocks for the modern dialogs. They paint with UiColors(), so they follow the
++/// theme on their next repaint, and they mirror themselves in a right-to-left layout.
++namespace ui
++{
++/// An on/off switch: a rounded track with a knob that slides when toggled. Checkable; use toggled().
++class ToggleSwitch : public QAbstractButton
++{
++public:
++  explicit ToggleSwitch(QWidget * parent = nullptr);
++
++  QSize sizeHint() const override;
++  QSize minimumSizeHint() const override { return sizeHint(); }
++
++protected:
++  void paintEvent(QPaintEvent * event) override;
++  void enterEvent(QEnterEvent * event) override;
++  void leaveEvent(QEvent * event) override;
++  bool hitButton(QPoint const & pos) const override;
++
++private:
++  void AnimateTo(bool checked);
++
++  QVariantAnimation * m_anim;
++  qreal m_pos = 0.0;  // 0 = off, 1 = on.
++  bool m_hover = false;
++};
++
++/// A row of mutually exclusive choices with a pill that slides to the selected one.
++class SegmentedControl : public QWidget
++{
++public:
++  explicit SegmentedControl(QStringList options, QWidget * parent = nullptr);
++
++  int CurrentIndex() const { return m_current; }
++  /// Selects |index| without calling the activation callback.
++  void SetCurrentIndex(int index, bool animate = false);
++  /// Called with the new index when the user picks another option.
++  std::function<void(int)> onActivated;
++
++  QSize sizeHint() const override;
++  QSize minimumSizeHint() const override;
++
++protected:
++  void paintEvent(QPaintEvent * event) override;
++  void mousePressEvent(QMouseEvent * event) override;
++  void mouseMoveEvent(QMouseEvent * event) override;
++  void leaveEvent(QEvent * event) override;
++  void keyPressEvent(QKeyEvent * event) override;
++
++private:
++  int IndexAt(QPoint const & pos) const;
++  QRectF SegmentRect(qreal index) const;
++  void Activate(int index);
++
++  QStringList m_options;
++  int m_current = 0;
++  int m_hover = -1;
++  qreal m_indicator = 0.0;  // Animated index of the pill.
++  QVariantAnimation * m_anim;
++};
++
++/// A round, softly tinted badge with an SVG icon from the resources recolored with |hue|.
++class IconBadge : public QWidget
++{
++public:
++  IconBadge(QString iconPath, QColor hue, int diameter = 36, QWidget * parent = nullptr);
++  void SetHue(QColor const & hue);
++
++protected:
++  void paintEvent(QPaintEvent * event) override;
++
++private:
++  QString m_icon;
++  QColor m_hue;
++};
++
++/// A chevron that turns when its section expands or collapses.
++class ExpandChevron : public QWidget
++{
++public:
++  explicit ExpandChevron(QWidget * parent = nullptr);
++  void SetExpanded(bool expanded, bool animate = true);
++
++protected:
++  void paintEvent(QPaintEvent * event) override;
++
++private:
++  QVariantAnimation * m_anim;
++  qreal m_angle = 0.0;
++};
++
++/// A gradient banner for dialog headers, with soft light blobs and thin contour lines.
++/// In the dark theme the colors are deepened. With drift, the blobs move slowly while it is shown.
++class GradientBanner : public QWidget
++{
++public:
++  GradientBanner(std::vector<QColor> stops, bool drift, QWidget * parent = nullptr);
++
++protected:
++  void paintEvent(QPaintEvent * event) override;
++  void showEvent(QShowEvent * event) override;
++  void hideEvent(QHideEvent * event) override;
++
++private:
++  std::vector<QColor> m_stops;
++  QVariantAnimation * m_drift = nullptr;
++  qreal m_phase = 0.0;
++};
++
++/// Animates |body| open or closed by its maximum height. When open, the limit is lifted at the end.
++void AnimateExpand(QWidget * body, bool expand, int durationMs = 220);
++}  // namespace ui
 +}  // namespace qt
 diff --git a/qt/update_dialog.cpp b/qt/update_dialog.cpp
 index c4b9d5bac7..caafc9f21f 100644
